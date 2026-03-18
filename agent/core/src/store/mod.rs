@@ -187,37 +187,40 @@ impl Store {
 
     /// Fetch a single session by its UUID.
     pub async fn get_session(&self, id: &str) -> Result<Option<Session>> {
-        let row = sqlx::query!(
+        let row = sqlx::query(
             r#"
             SELECT id, source, session_key,
                    started_at, ended_at, branch, cwd,
-                   event_count, turn_count, active_seconds, compact_count,
+                   event_count,
+                   (SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.id) AS turn_count,
+                   active_seconds, compact_count,
                    tool_stats, created_at, updated_at
             FROM sessions
             WHERE id = ?
             "#,
-            id
         )
+        .bind(id)
         .fetch_optional(&self.pool)
         .await
         .context("fetching session")?;
 
-        row.map(|r| {
+        row.map(|r: sqlx::sqlite::SqliteRow| {
+            use sqlx::Row;
             build_session(
-                r.id,       // Option<String> — sqlx infers PK as optional
-                r.source,
-                r.session_key,
-                r.started_at,
-                r.ended_at,
-                r.branch,
-                r.cwd,
-                r.event_count,
-                r.turn_count,
-                r.active_seconds,
-                r.compact_count,
-                r.tool_stats,
-                r.created_at,
-                r.updated_at,
+                Some(r.try_get("id")?),
+                r.try_get("source")?,
+                r.try_get("session_key")?,
+                r.try_get("started_at")?,
+                r.try_get("ended_at")?,
+                r.try_get("branch")?,
+                r.try_get("cwd")?,
+                r.try_get("event_count")?,
+                r.try_get("turn_count")?,
+                r.try_get("active_seconds")?,
+                r.try_get("compact_count")?,
+                r.try_get("tool_stats")?,
+                r.try_get("created_at")?,
+                r.try_get("updated_at")?,
             )
         })
         .transpose()
@@ -225,40 +228,43 @@ impl Store {
 
     /// List sessions ordered by `started_at DESC`.
     pub async fn list_sessions(&self, limit: i64, offset: i64) -> Result<Vec<Session>> {
-        let rows = sqlx::query!(
+        let rows = sqlx::query(
             r#"
             SELECT id, source, session_key,
                    started_at, ended_at, branch, cwd,
-                   event_count, turn_count, active_seconds, compact_count,
+                   event_count,
+                   (SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.id) AS turn_count,
+                   active_seconds, compact_count,
                    tool_stats, created_at, updated_at
             FROM sessions
             ORDER BY started_at DESC
             LIMIT ? OFFSET ?
             "#,
-            limit,
-            offset
         )
+        .bind(limit)
+        .bind(offset)
         .fetch_all(&self.pool)
         .await
         .context("listing sessions")?;
 
         rows.into_iter()
-            .map(|r| {
+            .map(|r: sqlx::sqlite::SqliteRow| {
+                use sqlx::Row;
                 build_session(
-                    r.id,
-                    r.source,
-                    r.session_key,
-                    r.started_at,
-                    r.ended_at,
-                    r.branch,
-                    r.cwd,
-                    r.event_count,
-                    r.turn_count,
-                    r.active_seconds,
-                    r.compact_count,
-                    r.tool_stats,
-                    r.created_at,
-                    r.updated_at,
+                    Some(r.try_get("id")?),
+                    r.try_get("source")?,
+                    r.try_get("session_key")?,
+                    r.try_get("started_at")?,
+                    r.try_get("ended_at")?,
+                    r.try_get("branch")?,
+                    r.try_get("cwd")?,
+                    r.try_get("event_count")?,
+                    r.try_get("turn_count")?,
+                    r.try_get("active_seconds")?,
+                    r.try_get("compact_count")?,
+                    r.try_get("tool_stats")?,
+                    r.try_get("created_at")?,
+                    r.try_get("updated_at")?,
                 )
             })
             .collect()
