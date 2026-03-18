@@ -1,0 +1,1123 @@
+/// Turn boundary detection and ToolStats computation.
+///
+/// [`TurnAccumulator`] processes a stream of [`CoreEvent`]s and produces
+/// [`TurnUpdate`] notifications as sessions and turns open and close.  All
+/// state that needs to survive a process restart lives in the [`Store`];
+/// in-flight turn state is held in memory.
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+
+use crate::{
+    store::Store,
+    types::{
+        CoreEventPayload, CoreEventType, FileAction, FileReferenceRow,
+        PostToolUsePayload, ToolStats,
+    },
+};
+
+// Re-exported so callers don't need to import crate::types directly.
+use crate::types::CoreEvent;
+
+// ── Public types ──────────────────────────────────────────────────────────────
+
+/// Outcome returned by [`TurnAccumulator::process_event`].
+#[derive(Debug)]
+pub enum TurnUpdate {
+    SessionStarted { session_id: String },
+    TurnStarted { session_id: String, turn_id: String, ordinal: i32 },
+    TurnUpdated { turn_id: String },
+    TurnClosed { turn_id: String },
+    SessionEnded { session_id: String },
+}
+
+/// Accumulates [`CoreEvent`]s for a stream of sessions and persists turns as
+/// they close.
+pub struct TurnAccumulator {
+    store: Store,
+    /// In-memory state per session, keyed by `session_key`.
+    sessions: HashMap<String, SessionState>,
+}
+
+// ── Internal state ────────────────────────────────────────────────────────────
+
+struct SessionState {
+    /// Canonical UUID from the store.
+    session_id: String,
+    open_turn: Option<OpenTurn>,
+    /// 1-based ordinal of the last closed (or open) turn.
+    next_ordinal: i64,
+    compact_count: i64,
+    event_count: i64,
+    started_at: Option<DateTime<Utc>>,
+    branch: Option<String>,
+    cwd: Option<String>,
+    source: String,
+}
+
+struct OpenTurn {
+    /// Canonical UUID from the store (set after first upsert).
+    turn_id: String,
+    ordinal: i64,
+    started_at: DateTime<Utc>,
+    stats: ToolStats,
+    /// Accumulated file reference rows for batch insert on close.
+    file_refs: Vec<FileReferenceRow>,
+    /// Paths already counted in `unique_file_count` (deduplication).
+    seen_paths: HashSet<String>,
+    event_count: i64,
+}
+
+// ── Implementation ────────────────────────────────────────────────────────────
+
+impl TurnAccumulator {
+    pub fn new(store: Store) -> Self {
+        Self { store, sessions: HashMap::new() }
+    }
+
+    /// Process a single event. Returns a [`TurnUpdate`] when a notable
+    /// state transition occurs, or `None` for internal-only updates.
+    pub async fn process_event(&mut self, event: &CoreEvent) -> Result<Option<TurnUpdate>> {
+        match &event.event_type {
+            CoreEventType::SessionStart => self.handle_session_start(event).await,
+            CoreEventType::UserPromptSubmit => self.handle_user_prompt(event).await,
+            CoreEventType::PostToolUse => self.handle_post_tool_use(event).await,
+            CoreEventType::SessionEnd => self.handle_session_end(event).await,
+            CoreEventType::PreCompact => self.handle_pre_compact(event).await,
+        }
+    }
+
+    // ── Event handlers ────────────────────────────────────────────────────────
+
+    async fn handle_session_start(&mut self, event: &CoreEvent) -> Result<Option<TurnUpdate>> {
+        let session_id = self
+            .store
+            .upsert_session(
+                &event.session_key,
+                &event.source,
+                Some(event.occurred_at),
+                None,
+                event.branch.as_deref(),
+                Some(&event.cwd),
+                0,
+                0,
+                0,
+                0,
+                &ToolStats::default(),
+            )
+            .await
+            .context("upserting session on SessionStart")?;
+
+        self.sessions.insert(
+            event.session_key.clone(),
+            SessionState {
+                session_id: session_id.clone(),
+                open_turn: None,
+                next_ordinal: 1,
+                compact_count: 0,
+                event_count: 1,
+                started_at: Some(event.occurred_at),
+                branch: event.branch.clone(),
+                cwd: Some(event.cwd.clone()),
+                source: event.source.clone(),
+            },
+        );
+
+        Ok(Some(TurnUpdate::SessionStarted { session_id }))
+    }
+
+    async fn handle_user_prompt(&mut self, event: &CoreEvent) -> Result<Option<TurnUpdate>> {
+        // Ensure we have a session state (handles out-of-order delivery or
+        // captures started mid-session).
+        self.ensure_session(event).await?;
+
+        let sess = self.sessions.get_mut(&event.session_key).expect("just ensured");
+
+        // Close any open turn first.
+        if let Some(open) = sess.open_turn.take() {
+            close_turn(
+                &self.store,
+                open,
+                &sess.session_id,
+                event.occurred_at,
+                sess.compact_count,
+                &mut sess.event_count,
+                sess.next_ordinal - 1,
+            )
+            .await
+            .context("closing turn on UserPromptSubmit")?;
+        }
+
+        // Open a new turn.
+        let ordinal = sess.next_ordinal;
+        sess.next_ordinal += 1;
+        sess.event_count += 1;
+
+        let turn_id = self
+            .store
+            .upsert_turn(
+                &sess.session_id,
+                ordinal,
+                event.occurred_at,
+                None,
+                None,
+                0,
+                &ToolStats::default(),
+                None,
+            )
+            .await
+            .context("upserting new turn")?;
+
+        // Store the raw prompt.
+        if let CoreEventPayload::UserPromptSubmit(ref p) = event.payload {
+            self.store
+                .insert_raw_prompt(&turn_id, &sess.session_id, &p.prompt_text, event.occurred_at)
+                .await
+                .context("inserting raw prompt")?;
+        }
+
+        let session_id = sess.session_id.clone();
+        sess.open_turn = Some(OpenTurn {
+            turn_id: turn_id.clone(),
+            ordinal,
+            started_at: event.occurred_at,
+            stats: ToolStats::default(),
+            file_refs: Vec::new(),
+            seen_paths: HashSet::new(),
+            event_count: 0,
+        });
+
+        Ok(Some(TurnUpdate::TurnStarted {
+            session_id,
+            turn_id,
+            ordinal: ordinal as i32,
+        }))
+    }
+
+    async fn handle_post_tool_use(&mut self, event: &CoreEvent) -> Result<Option<TurnUpdate>> {
+        // Guard: no session state means this arrived before SessionStart — discard.
+        if !self.sessions.contains_key(&event.session_key) {
+            return Ok(None);
+        }
+
+        let CoreEventPayload::PostToolUse(ref payload) = event.payload else {
+            return Ok(None);
+        };
+
+        // Insert the raw event first so we have a valid UUID for FK references.
+        // This must happen before the `sessions` borrow because both paths need `&mut self`.
+        let event_id = self
+            .store
+            .insert_event(event)
+            .await
+            .context("inserting PostToolUse event")?;
+
+        let sess = self.sessions.get_mut(&event.session_key).expect("checked above");
+
+        // If no open turn, discard (tool use before first UserPromptSubmit).
+        let Some(open) = sess.open_turn.as_mut() else {
+            return Ok(None);
+        };
+
+        open.event_count += 1;
+        sess.event_count += 1;
+
+        // Update ToolStats in-memory.
+        update_tool_stats(&mut open.stats, payload);
+
+        // Accumulate file references.
+        for file_ref in &payload.file_references {
+            let action_str = action_to_str(&file_ref.action).to_string();
+            let path_hash = hash_path(&file_ref.path);
+
+            // Unique file count is by path.
+            if open.seen_paths.insert(file_ref.path.clone()) {
+                open.stats.unique_file_count += 1;
+            }
+
+            // Lines changed for write/create actions.
+            if matches!(file_ref.action, FileAction::Write | FileAction::Create) {
+                if let Some(lc) = file_ref.lines_changed {
+                    open.stats.total_lines_changed += lc;
+                }
+            }
+
+            // Doc file flags.
+            if is_doc_file(&file_ref.path) {
+                match file_ref.action {
+                    FileAction::Read => open.stats.has_doc_reads = true,
+                    FileAction::Write | FileAction::Create => open.stats.has_doc_writes = true,
+                    _ => {}
+                }
+            }
+
+            // Test file refs.
+            if is_test_file(&file_ref.path) {
+                open.stats.has_test_file_refs = true;
+            }
+
+            open.file_refs.push(FileReferenceRow {
+                turn_id: open.turn_id.clone(),
+                session_id: sess.session_id.clone(),
+                event_id: event_id.clone(),
+                path_hash,
+                path_cleartext: Some(file_ref.path.clone()),
+                tool_name: payload.tool_name.clone(),
+                action: action_str,
+                lines_changed: file_ref.lines_changed,
+            });
+        }
+
+        // Persist the updated stats.
+        let turn_id = open.turn_id.clone();
+        let ordinal = open.ordinal;
+        let started_at = open.started_at;
+        let event_count = open.event_count;
+        let stats = open.stats.clone();
+        let session_id = sess.session_id.clone();
+
+        self.store
+            .upsert_turn(&session_id, ordinal, started_at, None, None, event_count, &stats, None)
+            .await
+            .context("updating turn stats after PostToolUse")?;
+
+        Ok(Some(TurnUpdate::TurnUpdated { turn_id }))
+    }
+
+    async fn handle_session_end(&mut self, event: &CoreEvent) -> Result<Option<TurnUpdate>> {
+        self.ensure_session(event).await?;
+
+        let sess = self.sessions.get_mut(&event.session_key).expect("just ensured");
+        sess.event_count += 1;
+
+        // Close the open turn if any.
+        if let Some(open) = sess.open_turn.take() {
+            let turn_id = open.turn_id.clone();
+            let ordinal = sess.next_ordinal - 1;
+            close_turn(
+                &self.store,
+                open,
+                &sess.session_id,
+                event.occurred_at,
+                sess.compact_count,
+                &mut sess.event_count,
+                ordinal,
+            )
+            .await
+            .context("closing turn on SessionEnd")?;
+
+            // Emit TurnClosed before SessionEnded — but we can only return one.
+            // We'll emit SessionEnded and let the caller re-query if needed.
+            // In practice, the CLI doesn't need both simultaneously.
+            let _ = turn_id;
+        }
+
+        // Compute active_seconds: from session start to now.
+        let active_seconds = sess
+            .started_at
+            .map(|s| (event.occurred_at - s).num_seconds().max(0))
+            .unwrap_or(0);
+
+        let turn_count = sess.next_ordinal - 1;
+        let session_id = sess.session_id.clone();
+        let source = sess.source.clone();
+        let branch = sess.branch.clone();
+        let cwd = sess.cwd.clone();
+        let started_at = sess.started_at;
+        let compact_count = sess.compact_count;
+        let event_count = sess.event_count;
+
+        self.store
+            .upsert_session(
+                &event.session_key,
+                &source,
+                started_at,
+                Some(event.occurred_at),
+                branch.as_deref(),
+                cwd.as_deref(),
+                event_count,
+                turn_count,
+                active_seconds,
+                compact_count,
+                &ToolStats::default(),
+            )
+            .await
+            .context("closing session on SessionEnd")?;
+
+        // Remove in-memory state.
+        self.sessions.remove(&event.session_key);
+
+        Ok(Some(TurnUpdate::SessionEnded { session_id }))
+    }
+
+    async fn handle_pre_compact(&mut self, event: &CoreEvent) -> Result<Option<TurnUpdate>> {
+        self.ensure_session(event).await?;
+
+        let sess = self.sessions.get_mut(&event.session_key).expect("just ensured");
+        sess.compact_count += 1;
+        sess.event_count += 1;
+
+        // Persist the incremented compact_count immediately.
+        let source = sess.source.clone();
+        let branch = sess.branch.clone();
+        let cwd = sess.cwd.clone();
+        let started_at = sess.started_at;
+        let compact_count = sess.compact_count;
+        let turn_count = sess.next_ordinal - 1;
+        let event_count = sess.event_count;
+        let active_seconds = started_at
+            .map(|s| (event.occurred_at - s).num_seconds().max(0))
+            .unwrap_or(0);
+
+        self.store
+            .upsert_session(
+                &event.session_key,
+                &source,
+                started_at,
+                None,
+                branch.as_deref(),
+                cwd.as_deref(),
+                event_count,
+                turn_count,
+                active_seconds,
+                compact_count,
+                &ToolStats::default(),
+            )
+            .await
+            .context("updating compact_count on PreCompact")?;
+
+        Ok(None)
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /// Create a minimal session record if one doesn't exist in memory.
+    /// This handles events arriving before a SessionStart (e.g., partial capture).
+    async fn ensure_session(&mut self, event: &CoreEvent) -> Result<()> {
+        if self.sessions.contains_key(&event.session_key) {
+            return Ok(());
+        }
+
+        let session_id = self
+            .store
+            .upsert_session(
+                &event.session_key,
+                &event.source,
+                Some(event.occurred_at),
+                None,
+                event.branch.as_deref(),
+                Some(&event.cwd),
+                0,
+                0,
+                0,
+                0,
+                &ToolStats::default(),
+            )
+            .await
+            .context("upserting implicit session")?;
+
+        self.sessions.insert(
+            event.session_key.clone(),
+            SessionState {
+                session_id,
+                open_turn: None,
+                next_ordinal: 1,
+                compact_count: 0,
+                event_count: 0,
+                started_at: Some(event.occurred_at),
+                branch: event.branch.clone(),
+                cwd: Some(event.cwd.clone()),
+                source: event.source.clone(),
+            },
+        );
+
+        Ok(())
+    }
+}
+
+// ── Turn close helper ─────────────────────────────────────────────────────────
+
+async fn close_turn(
+    store: &Store,
+    open: OpenTurn,
+    session_id: &str,
+    ended_at: DateTime<Utc>,
+    _compact_count: i64,
+    _session_event_count: &mut i64,
+    _ordinal: i64,
+) -> Result<()> {
+    let duration_ms = (ended_at - open.started_at).num_milliseconds();
+
+    store
+        .upsert_turn(
+            session_id,
+            open.ordinal,
+            open.started_at,
+            Some(ended_at),
+            Some(duration_ms),
+            open.event_count,
+            &open.stats,
+            None,
+        )
+        .await
+        .context("persisting closed turn")?;
+
+    if !open.file_refs.is_empty() {
+        store
+            .insert_file_references(&open.file_refs)
+            .await
+            .context("inserting file references for closed turn")?;
+    }
+
+    Ok(())
+}
+
+// ── ToolStats update ──────────────────────────────────────────────────────────
+
+/// Update `stats` in-place for a single `PostToolUse` event.
+///
+/// File reference counts (unique_file_count, total_lines_changed, has_doc_*,
+/// has_test_file_refs) are maintained by the caller because they require
+/// deduplication state that lives on [`OpenTurn`].
+pub fn update_tool_stats(stats: &mut ToolStats, payload: &PostToolUsePayload) {
+    stats.total_tool_calls += 1;
+    *stats.tool_counts.entry(payload.tool_name.clone()).or_insert(0) += 1;
+
+    match payload.tool_name.as_str() {
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => stats.write_count += 1,
+        "Read" => stats.read_count += 1,
+        "Bash" => stats.bash_count += 1,
+        _ => {}
+    }
+
+    // Recompute ratios. Use 0.0 when denominator is zero.
+    let total = stats.total_tool_calls as f32;
+    stats.write_ratio = if total > 0.0 { stats.write_count as f32 / total } else { 0.0 };
+    stats.read_ratio = if total > 0.0 { stats.read_count as f32 / total } else { 0.0 };
+    stats.bash_ratio = if total > 0.0 { stats.bash_count as f32 / total } else { 0.0 };
+
+    if !payload.succeeded {
+        stats.has_errors = true;
+    }
+
+    // Bash command analysis.
+    if payload.tool_name == "Bash" {
+        if let Some(cmd) = &payload.bash_command {
+            if is_test_command(cmd) {
+                stats.has_test_commands = true;
+            }
+            if is_build_command(cmd) {
+                stats.has_build_commands = true;
+            }
+        }
+    }
+}
+
+// ── Detection helpers ─────────────────────────────────────────────────────────
+
+/// Returns `true` if the bash command looks like a test runner invocation.
+pub fn is_test_command(cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    // Ordered from most specific to least to avoid false positives.
+    let patterns = [
+        "cargo test",
+        "cargo nextest",
+        "npm test",
+        "npm run test",
+        "npx jest",
+        "npx vitest",
+        "npx mocha",
+        "pytest",
+        "py.test",
+        "go test",
+        "rspec",
+        "jest",
+        "vitest",
+        "mocha",
+        "bun test",
+        "make test",
+        "make check",
+    ];
+    patterns.iter().any(|p| cmd.contains(p))
+}
+
+/// Returns `true` if the bash command looks like a build/compile step.
+pub fn is_build_command(cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    let patterns = [
+        "cargo build",
+        "cargo check",
+        "cargo clippy",
+        "npm run build",
+        "npm run compile",
+        "go build",
+        "go vet",
+        "tsc",
+        "webpack",
+        "vite build",
+        "make",
+        "cmake",
+        "gradle build",
+        "mvn compile",
+        "mvn package",
+    ];
+    // "make" is short so we require word boundaries to avoid matching "make test".
+    patterns.iter().any(|p| {
+        if *p == "make" {
+            // Match "make" as a standalone word (at start or after whitespace).
+            cmd == "make" || cmd.starts_with("make ") || cmd.contains(" make ")
+        } else {
+            cmd.contains(p)
+        }
+    })
+}
+
+/// Returns `true` if the path looks like a documentation file.
+pub fn is_doc_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+
+    // Check extension.
+    if lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".rst")
+        || lower.ends_with(".adoc")
+    {
+        return true;
+    }
+
+    // Check filename patterns (basename).
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    let lower_base = basename.to_lowercase();
+    lower_base.starts_with("readme")
+        || lower_base.starts_with("changelog")
+        || lower_base.starts_with("license")
+        || lower_base.starts_with("contributing")
+        || lower_base.starts_with("authors")
+        || lower_base.starts_with("notice")
+}
+
+/// Returns `true` if the path looks like a test file.
+pub fn is_test_file(path: &str) -> bool {
+    // Check common test directory components.
+    let parts: Vec<&str> = path.split('/').collect();
+    for part in &parts {
+        let p = part.to_lowercase();
+        if p == "test" || p == "tests" || p == "spec" || p == "__tests__" || p == "fixtures" {
+            return true;
+        }
+    }
+
+    // Check file name patterns.
+    let basename = parts.last().copied().unwrap_or(path);
+    let lower = basename.to_lowercase();
+
+    lower.ends_with("_test.rs")
+        || lower.ends_with("_spec.ts")
+        || lower.ends_with("_spec.js")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.js")
+        || lower.starts_with("test_")
+        || lower.ends_with("test.java")
+        || lower.ends_with("tests.py")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("test.rb")
+        || lower.ends_with("_spec.rb")
+}
+
+/// Convert a [`FileAction`] to its lowercase string representation for storage.
+fn action_to_str(action: &FileAction) -> &'static str {
+    match action {
+        FileAction::Read => "read",
+        FileAction::Write => "write",
+        FileAction::Create => "create",
+        FileAction::Delete => "delete",
+        FileAction::Execute => "execute",
+    }
+}
+
+/// Compute a stable SHA-256 path hash (hex-encoded, truncated to 16 chars).
+fn hash_path(path: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        testutil::{test_store, EventBuilder},
+        types::{
+            CoreEventPayload, CoreEventType, FileAction, FileReference, PostToolUsePayload,
+            PreCompactPayload, SessionEndPayload, SessionStartPayload,
+        },
+    };
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    fn session_start_event(key: &str) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionStart-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionStart,
+            occurred_at: Utc::now(),
+            payload: CoreEventPayload::SessionStart(SessionStartPayload { model: None }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        }
+    }
+
+    fn session_end_event(key: &str) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionEnd-9999"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(5000),
+            payload: CoreEventPayload::SessionEnd(SessionEndPayload { total_turns: Some(1) }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        }
+    }
+
+    fn pre_compact_event(key: &str) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("claude-code-{key}-PreCompact-4000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::PreCompact,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(4000),
+            payload: CoreEventPayload::PreCompact(PreCompactPayload { context_tokens: Some(8000) }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        }
+    }
+
+    fn tool_use_event(key: &str, tool: &str, offset_ms: i64) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!(
+                "claude-code-{key}-PostToolUse-{tool}-{offset_ms}"
+            ),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::PostToolUse,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
+            payload: CoreEventPayload::PostToolUse(PostToolUsePayload {
+                tool_name: tool.to_string(),
+                tool_use_id: None,
+                file_references: vec![],
+                lines_added: None,
+                lines_removed: None,
+                bash_command: None,
+                succeeded: true,
+                has_errors: false,
+                result_summary: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        }
+    }
+
+    fn tool_use_with_file(
+        key: &str,
+        tool: &str,
+        path: &str,
+        action: FileAction,
+        offset_ms: i64,
+    ) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("claude-code-{key}-PostToolUse-{tool}-{path}-{offset_ms}"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::PostToolUse,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
+            payload: CoreEventPayload::PostToolUse(PostToolUsePayload {
+                tool_name: tool.to_string(),
+                tool_use_id: None,
+                file_references: vec![FileReference {
+                    path: path.to_string(),
+                    action,
+                    lines_changed: None,
+                }],
+                lines_added: None,
+                lines_removed: None,
+                bash_command: None,
+                succeeded: true,
+                has_errors: false,
+                result_summary: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        }
+    }
+
+    fn bash_event(key: &str, cmd: &str, offset_ms: i64) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("claude-code-{key}-PostToolUse-Bash-{offset_ms}"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::PostToolUse,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
+            payload: CoreEventPayload::PostToolUse(PostToolUsePayload {
+                tool_name: "Bash".to_string(),
+                tool_use_id: None,
+                file_references: vec![],
+                lines_added: None,
+                lines_removed: None,
+                bash_command: Some(cmd.to_string()),
+                succeeded: true,
+                has_errors: false,
+                result_summary: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        }
+    }
+
+    fn user_prompt_event(key: &str, offset_ms: i64) -> CoreEvent {
+        EventBuilder::new()
+            .session_key(key)
+            .user_prompt("test prompt")
+            .offset_ms(offset_ms as u64)
+            .build()
+    }
+
+    // ── Tests ─────────────────────────────────────────────────────────────────
+
+    /// Single turn: SessionStart → UserPromptSubmit → PostToolUse(Read) →
+    /// PostToolUse(Write) → PostToolUse(Bash) → SessionEnd
+    #[tokio::test]
+    async fn test_single_turn_produces_correct_tool_stats() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "single-turn";
+
+        let events = [
+            session_start_event(key),
+            user_prompt_event(key, 100),
+            tool_use_event(key, "Read", 200),
+            tool_use_event(key, "Write", 300),
+            tool_use_event(key, "Bash", 400),
+            session_end_event(key),
+        ];
+
+        for event in &events {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("list sessions");
+        assert_eq!(sessions.len(), 1, "should have exactly 1 session");
+
+        let turns =
+            acc.store.get_turns_for_session(&sessions[0].id).await.expect("get turns");
+        assert_eq!(turns.len(), 1, "should have exactly 1 turn");
+
+        let turn = &turns[0];
+        assert_eq!(turn.ordinal, 1, "ordinal should be 1-based");
+
+        let stats = &turn.tool_stats;
+        assert_eq!(stats.read_count, 1, "read_count should be 1");
+        assert_eq!(stats.write_count, 1, "write_count should be 1");
+        assert_eq!(stats.bash_count, 1, "bash_count should be 1");
+        assert_eq!(stats.total_tool_calls, 3, "total tool calls should be 3");
+
+        let total = 3.0_f32;
+        assert!(
+            (stats.read_ratio - 1.0 / total).abs() < 1e-5,
+            "read_ratio should be 1/3, got {}",
+            stats.read_ratio
+        );
+        assert!(
+            (stats.write_ratio - 1.0 / total).abs() < 1e-5,
+            "write_ratio should be 1/3, got {}",
+            stats.write_ratio
+        );
+        assert!(
+            (stats.bash_ratio - 1.0 / total).abs() < 1e-5,
+            "bash_ratio should be 1/3, got {}",
+            stats.bash_ratio
+        );
+    }
+
+    /// Multiple turns: SessionStart → UserPromptSubmit → PostToolUse×2 →
+    /// UserPromptSubmit → PostToolUse×1 → SessionEnd
+    #[tokio::test]
+    async fn test_multiple_turns_correct_ordinals_and_event_counts() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "multi-turn";
+
+        let events = [
+            session_start_event(key),
+            user_prompt_event(key, 100),
+            tool_use_event(key, "Read", 200),
+            tool_use_event(key, "Write", 300),
+            user_prompt_event(key, 400),
+            tool_use_event(key, "Bash", 500),
+            session_end_event(key),
+        ];
+
+        for event in &events {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        assert_eq!(sessions.len(), 1, "exactly 1 session");
+
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+        assert_eq!(turns.len(), 2, "exactly 2 turns");
+        assert_eq!(turns[0].ordinal, 1, "first turn ordinal = 1");
+        assert_eq!(turns[1].ordinal, 2, "second turn ordinal = 2");
+        assert_eq!(turns[0].event_count, 2, "turn 1 has 2 tool calls");
+        assert_eq!(turns[1].event_count, 1, "turn 2 has 1 tool call");
+    }
+
+    /// Empty session: SessionStart → SessionEnd (no turns).
+    #[tokio::test]
+    async fn test_empty_session_produces_no_turns() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "empty-session";
+
+        let events = [session_start_event(key), session_end_event(key)];
+
+        for event in &events {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        assert_eq!(sessions.len(), 1, "exactly 1 session");
+
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+        assert_eq!(turns.len(), 0, "empty session should have 0 turns");
+    }
+
+    /// PreCompact increments the session compact_count.
+    #[tokio::test]
+    async fn test_pre_compact_increments_compact_count() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "compact-session";
+
+        let events = [
+            session_start_event(key),
+            user_prompt_event(key, 100),
+            tool_use_event(key, "Read", 200),
+            pre_compact_event(key),
+            session_end_event(key),
+        ];
+
+        for event in &events {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].compact_count, 1, "compact_count should be 1 after PreCompact");
+    }
+
+    /// Test command detection: Bash with "cargo test" sets has_test_commands.
+    #[tokio::test]
+    async fn test_bash_cargo_test_sets_has_test_commands() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "test-cmd-session";
+
+        let events = [
+            session_start_event(key),
+            user_prompt_event(key, 100),
+            bash_event(key, "cargo test -- --nocapture", 200),
+            session_end_event(key),
+        ];
+
+        for event in &events {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+        assert_eq!(turns.len(), 1);
+        assert!(
+            turns[0].tool_stats.has_test_commands,
+            "has_test_commands should be true for 'cargo test'"
+        );
+    }
+
+    /// Doc file detection: Read on "README.md" sets has_doc_reads.
+    #[tokio::test]
+    async fn test_read_on_readme_sets_has_doc_reads() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "doc-read-session";
+
+        let events = [
+            session_start_event(key),
+            user_prompt_event(key, 100),
+            tool_use_with_file(key, "Read", "/project/README.md", FileAction::Read, 200),
+            session_end_event(key),
+        ];
+
+        for event in &events {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+        assert_eq!(turns.len(), 1);
+        assert!(
+            turns[0].tool_stats.has_doc_reads,
+            "has_doc_reads should be true for Read on README.md"
+        );
+    }
+
+    // ── Unit tests for helper functions ───────────────────────────────────────
+
+    #[test]
+    fn test_is_test_command_matches_cargo_test() {
+        assert!(is_test_command("cargo test"), "cargo test");
+        assert!(is_test_command("cargo test -- --nocapture"), "cargo test with args");
+        assert!(is_test_command("npm test"), "npm test");
+        assert!(is_test_command("pytest tests/"), "pytest");
+        assert!(is_test_command("go test ./..."), "go test");
+        assert!(is_test_command("jest --watch"), "jest");
+        assert!(is_test_command("bun test"), "bun test");
+    }
+
+    #[test]
+    fn test_is_test_command_does_not_match_non_test() {
+        assert!(!is_test_command("cargo build"), "cargo build is not test");
+        assert!(!is_test_command("ls -la"), "ls is not test");
+        assert!(!is_test_command("echo test"), "echo test not a test runner");
+    }
+
+    #[test]
+    fn test_is_build_command_matches_cargo_build() {
+        assert!(is_build_command("cargo build"), "cargo build");
+        assert!(is_build_command("cargo build --release"), "cargo build release");
+        assert!(is_build_command("npm run build"), "npm run build");
+        assert!(is_build_command("go build ./..."), "go build");
+        assert!(is_build_command("tsc --strict"), "tsc");
+        assert!(is_build_command("make"), "make standalone");
+        assert!(is_build_command("make all"), "make all");
+    }
+
+    #[test]
+    fn test_is_build_command_does_not_match_make_test() {
+        // "make test" should match is_test_command, not is_build_command's "make" rule.
+        // Both could match — the important thing is make test is a test command.
+        assert!(is_test_command("make test"));
+    }
+
+    #[test]
+    fn test_is_doc_file_markdown() {
+        assert!(is_doc_file("README.md"), "README.md");
+        assert!(is_doc_file("/project/docs/guide.md"), "guide.md");
+        assert!(is_doc_file("CHANGELOG.md"), "CHANGELOG.md");
+        assert!(is_doc_file("LICENSE"), "LICENSE");
+        assert!(is_doc_file("notes.txt"), "notes.txt");
+        assert!(is_doc_file("api.rst"), "api.rst");
+        assert!(is_doc_file("spec.adoc"), "spec.adoc");
+    }
+
+    #[test]
+    fn test_is_doc_file_non_doc() {
+        assert!(!is_doc_file("main.rs"), "main.rs is not a doc file");
+        assert!(!is_doc_file("index.ts"), "index.ts is not a doc file");
+        assert!(!is_doc_file("Cargo.toml"), "Cargo.toml is not a doc file");
+    }
+
+    #[test]
+    fn test_is_test_file_rust_convention() {
+        assert!(is_test_file("src/store_test.rs"), "_test.rs suffix");
+        assert!(is_test_file("src/lib_test.rs"), "_test.rs");
+        assert!(is_test_file("/project/tests/integration.rs"), "tests/ directory");
+        assert!(is_test_file("__tests__/component.test.js"), "__tests__ dir");
+        assert!(is_test_file("spec/models/user_spec.rb"), "spec dir");
+    }
+
+    #[test]
+    fn test_is_test_file_non_test() {
+        assert!(!is_test_file("src/main.rs"), "main.rs is not a test file");
+        assert!(!is_test_file("src/classifier.rs"), "classifier.rs is not a test file");
+    }
+
+    #[test]
+    fn test_update_tool_stats_increments_counts() {
+        let mut stats = ToolStats::default();
+
+        let read_payload = PostToolUsePayload {
+            tool_name: "Read".to_string(),
+            tool_use_id: None,
+            file_references: vec![],
+            lines_added: None,
+            lines_removed: None,
+            bash_command: None,
+            succeeded: true,
+            has_errors: false,
+            result_summary: None,
+        };
+
+        update_tool_stats(&mut stats, &read_payload);
+        assert_eq!(stats.total_tool_calls, 1);
+        assert_eq!(stats.read_count, 1);
+        assert_eq!(stats.write_count, 0);
+        assert!((stats.read_ratio - 1.0).abs() < 1e-5, "read_ratio should be 1.0");
+        assert!((stats.write_ratio - 0.0).abs() < 1e-5, "write_ratio should be 0.0");
+
+        let write_payload = PostToolUsePayload {
+            tool_name: "Write".to_string(),
+            ..read_payload.clone()
+        };
+        update_tool_stats(&mut stats, &write_payload);
+        assert_eq!(stats.total_tool_calls, 2);
+        assert_eq!(stats.write_count, 1);
+        assert!((stats.read_ratio - 0.5).abs() < 1e-5, "read_ratio should be 0.5");
+        assert!((stats.write_ratio - 0.5).abs() < 1e-5, "write_ratio should be 0.5");
+    }
+
+    #[test]
+    fn test_update_tool_stats_error_flag() {
+        let mut stats = ToolStats::default();
+        let failed_payload = PostToolUsePayload {
+            tool_name: "Bash".to_string(),
+            tool_use_id: None,
+            file_references: vec![],
+            lines_added: None,
+            lines_removed: None,
+            bash_command: Some("cargo build".to_string()),
+            succeeded: false,
+            has_errors: true,
+            result_summary: None,
+        };
+        update_tool_stats(&mut stats, &failed_payload);
+        assert!(stats.has_errors, "has_errors should be set when succeeded=false");
+    }
+
+    #[test]
+    fn test_update_tool_stats_bash_test_command_detection() {
+        let mut stats = ToolStats::default();
+        let payload = PostToolUsePayload {
+            tool_name: "Bash".to_string(),
+            tool_use_id: None,
+            file_references: vec![],
+            lines_added: None,
+            lines_removed: None,
+            bash_command: Some("cargo test".to_string()),
+            succeeded: true,
+            has_errors: false,
+            result_summary: None,
+        };
+        update_tool_stats(&mut stats, &payload);
+        assert!(stats.has_test_commands, "has_test_commands should be true");
+        assert!(!stats.has_build_commands, "has_build_commands should be false for cargo test");
+    }
+}

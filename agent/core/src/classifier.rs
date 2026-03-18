@@ -1,0 +1,890 @@
+use crate::types::ToolStats;
+
+/// The result of classifying a turn via heuristic scoring.
+#[derive(Debug, Clone)]
+pub struct ClassificationResult {
+    /// Underscore slug: "context_loading", "debugging", "unclassified", etc.
+    pub category: String,
+    /// Confidence in [0.0, 1.0].
+    pub confidence: f32,
+    /// Always "heuristic" for this classifier.
+    pub method: String,
+    /// Human-readable explanation of what signals fired.
+    pub evidence: String,
+    /// Second-ranked category, or the actual winner when category is "unclassified".
+    pub runner_up_category: Option<String>,
+    pub runner_up_confidence: Option<f32>,
+}
+
+// ── Per-category scoring functions ───────────────────────────────────────────
+// Each returns a raw score in [0.0, 1.0].  All implement the rules from
+// Section 7 of .claude_docs/phase-1-spec.md verbatim.
+
+fn score_context_loading(stats: &ToolStats) -> f32 {
+    let mut score = 0.0_f32;
+
+    if stats.write_ratio < 0.1 {
+        score += 0.35;
+    }
+    if stats.read_ratio > 0.7 {
+        score += 0.30;
+    }
+    if stats.has_doc_reads {
+        score += 0.20;
+    }
+    if stats.total_tool_calls > 3 {
+        score += 0.10;
+    }
+    if stats.unique_file_count > 4 {
+        score += 0.10;
+    }
+    if stats.tool_counts.contains_key("LS") {
+        score += 0.10;
+    }
+    if stats.tool_counts.contains_key("Glob") {
+        score += 0.10;
+    }
+    if stats.tool_counts.contains_key("Grep") {
+        score += 0.10;
+    }
+
+    // Penalties
+    if stats.write_ratio > 0.5 {
+        score -= 0.30;
+    }
+    if stats.has_build_commands {
+        score -= 0.20;
+    }
+    if stats.has_test_commands {
+        score -= 0.10;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
+fn score_generation(stats: &ToolStats) -> f32 {
+    let mut score = 0.0_f32;
+
+    if stats.write_ratio > 0.6 {
+        score += 0.40;
+    }
+    if stats.total_lines_changed > 50 {
+        score += 0.20;
+    }
+    if stats.bash_ratio < 0.1 {
+        score += 0.15;
+    }
+    if stats.total_tool_calls > 2 {
+        score += 0.10;
+    }
+    if stats.tool_counts.contains_key("Write") {
+        score += 0.20;
+    }
+    if stats.has_test_file_refs {
+        score += 0.10;
+    }
+
+    // Penalties
+    if stats.has_test_commands {
+        score -= 0.15;
+    }
+    if stats.has_build_commands {
+        score -= 0.10;
+    }
+    if stats.read_ratio > 0.8 {
+        score -= 0.20;
+    }
+    if stats.has_errors {
+        score -= 0.15;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
+fn score_iteration(stats: &ToolStats) -> f32 {
+    let mut score = 0.0_f32;
+
+    let edit_count = stats.tool_counts.get("Edit").copied().unwrap_or(0)
+        + stats.tool_counts.get("MultiEdit").copied().unwrap_or(0);
+
+    if edit_count > 0 {
+        score += 0.30;
+    }
+    if stats.has_test_commands {
+        score += 0.25;
+    }
+    if stats.write_ratio > 0.2 && stats.write_ratio < 0.7 {
+        score += 0.20;
+    }
+    if stats.has_build_commands {
+        score += 0.15;
+    }
+    if stats.total_tool_calls > 4 {
+        score += 0.10;
+    }
+
+    // Penalties
+    if stats.write_ratio < 0.1 {
+        score -= 0.20;
+    }
+    if stats.total_tool_calls < 2 {
+        score -= 0.15;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
+fn score_debugging(stats: &ToolStats) -> f32 {
+    let mut score = 0.0_f32;
+
+    if stats.has_test_commands {
+        score += 0.30;
+    }
+    if stats.bash_ratio > 0.3 {
+        score += 0.25;
+    }
+    if stats.read_ratio > 0.5 {
+        score += 0.15;
+    }
+    if stats.write_ratio < 0.3 {
+        score += 0.10;
+    }
+    if stats.has_errors {
+        score += 0.20;
+    }
+
+    // Strong signal: many bash + few writes = running to inspect, not building
+    let bash_count = stats.tool_counts.get("Bash").copied().unwrap_or(0);
+    if bash_count > 2 && stats.write_ratio < 0.2 {
+        score += 0.25;
+    }
+
+    // Penalty: high write ratio means fixing (iteration), not debugging
+    if stats.write_ratio > 0.6 {
+        score -= 0.30;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
+fn score_testing(stats: &ToolStats) -> f32 {
+    let mut score = 0.0_f32;
+
+    if stats.has_test_commands {
+        score += 0.35;
+    }
+    if stats.has_test_file_refs {
+        score += 0.30;
+    }
+    if stats.bash_ratio > 0.3 {
+        score += 0.15;
+    }
+    if stats.has_build_commands {
+        score += 0.10;
+    }
+    // Penalty: pure test runs without writes are more likely debugging
+    if stats.write_ratio < 0.1 {
+        score -= 0.15;
+    }
+
+    score.max(0.0)
+}
+
+fn score_exploration(stats: &ToolStats) -> f32 {
+    let mut score = 0.0_f32;
+
+    if stats.bash_ratio > 0.2 {
+        score += 0.25;
+    }
+    if stats.read_ratio > 0.4 {
+        score += 0.20;
+    }
+    if stats.write_ratio < 0.2 {
+        score += 0.20;
+    }
+    if stats.unique_file_count > 5 {
+        score += 0.15;
+    }
+    if stats.tool_counts.contains_key("Grep") {
+        score += 0.15;
+    }
+    if stats.tool_counts.contains_key("Glob") {
+        score += 0.10;
+    }
+    if stats.total_tool_calls < 8 {
+        score += 0.10;
+    }
+
+    // Penalties: structured doc reading = context_loading, not exploration
+    if stats.has_doc_reads {
+        score -= 0.10;
+    }
+    if stats.write_ratio > 0.4 {
+        score -= 0.20;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
+fn score_documentation(stats: &ToolStats) -> f32 {
+    let mut score = 0.0_f32;
+
+    if stats.has_doc_writes {
+        score += 0.50;
+    }
+    if stats.has_doc_reads {
+        score += 0.20;
+    }
+    if stats.bash_ratio < 0.1 {
+        score += 0.10;
+    }
+    if stats.write_ratio > 0.4 {
+        score += 0.15;
+    }
+
+    // Penalties
+    if stats.has_test_commands {
+        score -= 0.20;
+    }
+    if stats.has_build_commands {
+        score -= 0.20;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
+fn score_code_review(stats: &ToolStats) -> f32 {
+    let mut score = 0.0_f32;
+
+    if stats.write_ratio < 0.1 {
+        score += 0.30;
+    }
+    if stats.read_ratio > 0.7 {
+        score += 0.25;
+    }
+    if stats.tool_counts.contains_key("Grep") {
+        score += 0.20;
+    }
+    if stats.total_tool_calls > 5 {
+        score += 0.10;
+    }
+    if stats.unique_file_count > 3 {
+        score += 0.10;
+    }
+    // Code review rarely involves bash
+    if stats.bash_ratio < 0.1 {
+        score += 0.10;
+    }
+
+    // Penalty: any writes disqualify heavy code review signal
+    if stats.write_ratio > 0.3 {
+        score -= 0.25;
+    }
+    if stats.has_test_commands {
+        score -= 0.15;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
+// ── Confidence formula ────────────────────────────────────────────────────────
+
+fn scale_factor(event_count: u32) -> f32 {
+    match event_count {
+        0 => 0.0,
+        1 => 0.4,
+        2 => 0.55,
+        3 => 0.65,
+        4 => 0.75,
+        5..=7 => 0.85,
+        8..=12 => 0.92,
+        _ => 1.0,
+    }
+}
+
+fn compute_confidence(winner_score: f32, runner_up_score: f32, event_count: u32) -> f32 {
+    let scale = scale_factor(event_count);
+    let gap = winner_score - runner_up_score;
+    let signal_strength = (winner_score * 0.6 + gap * 0.4).clamp(0.0, 1.0);
+    (scale * signal_strength).clamp(0.0, 1.0)
+}
+
+// ── Evidence generation ───────────────────────────────────────────────────────
+
+fn generate_evidence(stats: &ToolStats, winning_category: &str, confidence: f32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    // Generic signal evidence
+    if stats.write_ratio > 0.6 {
+        parts.push(format!(
+            "High write ratio ({:.0}% of file actions were writes)",
+            stats.write_ratio * 100.0
+        ));
+    }
+    if stats.read_ratio > 0.7 {
+        parts.push(format!(
+            "High read ratio ({:.0}% of file actions were reads)",
+            stats.read_ratio * 100.0
+        ));
+    }
+    if stats.has_test_commands {
+        parts.push("Test commands detected in Bash invocations".to_string());
+    }
+    if stats.has_build_commands {
+        parts.push("Build commands detected in Bash invocations".to_string());
+    }
+    if stats.has_doc_reads {
+        parts.push("Documentation files read (*.md, *.txt, README*)".to_string());
+    }
+    if stats.bash_ratio > 0.3 {
+        parts.push(format!(
+            "Bash-heavy session ({:.0}% of tool calls were Bash)",
+            stats.bash_ratio * 100.0
+        ));
+    }
+
+    // Category-specific evidence
+    match winning_category {
+        "iteration" => {
+            let edit_count = stats.tool_counts.get("Edit").copied().unwrap_or(0)
+                + stats.tool_counts.get("MultiEdit").copied().unwrap_or(0);
+            if edit_count > 0 {
+                parts.push(format!(
+                    "{} Edit/MultiEdit invocations (code refinement)",
+                    edit_count
+                ));
+            }
+        }
+        "debugging" => {
+            let bash_count = stats.tool_counts.get("Bash").copied().unwrap_or(0);
+            if bash_count > 2 {
+                parts.push(format!(
+                    "{} Bash invocations with low write ratio",
+                    bash_count
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    if confidence < 0.6 {
+        parts.push(format!(
+            "Below confidence threshold ({:.2} < 0.60) — unclassified",
+            confidence
+        ));
+    }
+
+    if parts.is_empty() {
+        format!(
+            "Category: {} (confidence {:.2}). Stats: {} tool calls, write_ratio={:.2}, \
+             read_ratio={:.2}, bash_ratio={:.2}.",
+            winning_category,
+            confidence,
+            stats.total_tool_calls,
+            stats.write_ratio,
+            stats.read_ratio,
+            stats.bash_ratio
+        )
+    } else {
+        format!(
+            "Category: {} (confidence {:.2}). Key signals: {}. Stats: {} tool calls, \
+             write_ratio={:.2}, read_ratio={:.2}, bash_ratio={:.2}.",
+            winning_category,
+            confidence,
+            parts.join("; "),
+            stats.total_tool_calls,
+            stats.write_ratio,
+            stats.read_ratio,
+            stats.bash_ratio
+        )
+    }
+}
+
+// ── Public API ────────────────────────────────────────────────────────────────
+
+/// Run the heuristic classifier against a set of tool statistics and return a
+/// [`ClassificationResult`].  Confidence below 0.60 maps to the `unclassified`
+/// category; the actual winner is preserved as the runner-up so the signal is
+/// not lost.
+pub fn classify(stats: &ToolStats) -> ClassificationResult {
+    // Collect (category_name, raw_score) pairs
+    let mut scores: Vec<(&str, f32)> = vec![
+        ("context_loading", score_context_loading(stats)),
+        ("generation", score_generation(stats)),
+        ("iteration", score_iteration(stats)),
+        ("debugging", score_debugging(stats)),
+        ("testing", score_testing(stats)),
+        ("exploration", score_exploration(stats)),
+        ("documentation", score_documentation(stats)),
+        ("code_review", score_code_review(stats)),
+    ];
+
+    // Sort descending by score, then alphabetically for stability on ties
+    scores.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(b.0))
+    });
+
+    let (winner_cat, winner_score) = scores[0];
+    let (runner_up_cat, runner_up_score) = scores.get(1).copied().unwrap_or(("", 0.0));
+
+    let confidence = compute_confidence(winner_score, runner_up_score, stats.total_tool_calls);
+
+    let (category, runner_up_category, runner_up_confidence) = if confidence < 0.6 {
+        // Demote winner to runner-up slot so data is preserved
+        (
+            "unclassified".to_string(),
+            Some(winner_cat.to_string()),
+            Some(winner_score),
+        )
+    } else {
+        (
+            winner_cat.to_string(),
+            Some(runner_up_cat.to_string()),
+            Some(runner_up_score),
+        )
+    };
+
+    let evidence = generate_evidence(stats, &category, confidence);
+
+    ClassificationResult {
+        category,
+        confidence,
+        method: "heuristic".to_string(),
+        evidence,
+        runner_up_category,
+        runner_up_confidence,
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::types::ToolStats;
+
+    fn base_stats() -> ToolStats {
+        ToolStats::default()
+    }
+
+    /// Build a ToolStats where only Read/Grep/Glob are present (no writes, no bash).
+    fn read_only_stats(unique_file_count: u32, extra_tools: &[(&str, u32)]) -> ToolStats {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Read".to_string(), 10u32);
+        for (name, count) in extra_tools {
+            tool_counts.insert(name.to_string(), *count);
+        }
+        let total = tool_counts.values().sum::<u32>();
+        ToolStats {
+            total_tool_calls: total,
+            read_count: 10,
+            write_count: 0,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 1.0,
+            bash_ratio: 0.0,
+            unique_file_count,
+            ..base_stats()
+        }
+    }
+
+    // 1. Context loading: read-heavy, no writes, doc reads, LS+Glob (not Grep — Grep also
+    //    boosts code_review).  Many unique files pushes context_loading ahead of code_review
+    //    because unique_file_count > 4 gives context_loading +0.10 extra.
+    #[test]
+    fn test_context_loading_high_read_low_write() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Read".to_string(), 10u32);
+        tool_counts.insert("Glob".to_string(), 4u32);
+        tool_counts.insert("LS".to_string(), 3u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 17,
+            read_count: 10,
+            write_count: 0,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 0.85,
+            bash_ratio: 0.0,
+            unique_file_count: 8,
+            has_doc_reads: true,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "context_loading",
+            "high read_ratio + LS/Glob + doc_reads + many unique files should classify as context_loading, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 2. Generation: high write ratio, many writes, many unique files, lines changed
+    #[test]
+    fn test_generation_high_write_ratio() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Write".to_string(), 5u32);
+        tool_counts.insert("Read".to_string(), 2u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 7,
+            read_count: 2,
+            write_count: 5,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.71,
+            read_ratio: 0.29,
+            bash_ratio: 0.0,
+            unique_file_count: 6,
+            total_lines_changed: 120,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "generation",
+            "write_ratio=0.71, write_count=5, unique_file_count=6 should be generation, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 3. Debugging: test commands + errors + bash-heavy
+    #[test]
+    fn test_debugging_test_commands_with_errors() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Bash".to_string(), 6u32);
+        tool_counts.insert("Read".to_string(), 4u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 10,
+            read_count: 4,
+            write_count: 0,
+            bash_count: 6,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 0.4,
+            bash_ratio: 0.6,
+            has_test_commands: true,
+            has_errors: true,
+            unique_file_count: 3,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "debugging",
+            "has_test_commands=true, has_errors=true, bash_ratio=0.6 should be debugging, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 4. Testing: test commands + test file refs + build commands + bash-heavy, no errors.
+    //    has_build_commands pushes testing to 0.90.  write_ratio=0.40 suppresses debugging's
+    //    write<0.3 and write<0.2 bonuses so testing wins with a clear margin.
+    #[test]
+    fn test_testing_test_commands_with_file_refs() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Bash".to_string(), 6u32);
+        tool_counts.insert("Write".to_string(), 4u32);
+        tool_counts.insert("Read".to_string(), 4u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 14,
+            read_count: 4,
+            write_count: 4,
+            bash_count: 6,
+            tool_counts,
+            write_ratio: 0.40,
+            read_ratio: 0.29,
+            bash_ratio: 0.43,
+            has_test_commands: true,
+            has_test_file_refs: true,
+            has_build_commands: true,
+            has_errors: false,
+            unique_file_count: 4,
+            ..base_stats()
+        };
+        // testing=0.90, runner_up (iteration)≈0.70, confidence ≥ 0.62
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "testing",
+            "has_test_commands=true, has_test_file_refs=true, has_build_commands=true should be testing, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 5. Exploration: only read tools (Read/Grep/Glob), few unique files, bash present
+    #[test]
+    fn test_exploration_bash_and_read_tools() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Bash".to_string(), 3u32);
+        tool_counts.insert("Grep".to_string(), 2u32);
+        tool_counts.insert("Glob".to_string(), 1u32);
+        tool_counts.insert("Read".to_string(), 1u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 7,
+            read_count: 1,
+            write_count: 0,
+            bash_count: 3,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 0.43,
+            bash_ratio: 0.43,
+            unique_file_count: 4,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "exploration",
+            "bash-heavy with grep/glob, no writes, few files should be exploration, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 6. Documentation: has_doc_writes + has_doc_reads + write_ratio=0.5 + no bash.
+    //    write_ratio kept at 0.5 (not >0.6) so generation's strongest rule (+0.40) does not
+    //    fire.  Enough events for scale to reach 0.92.
+    #[test]
+    fn test_documentation_doc_writes_no_bash() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Write".to_string(), 5u32);
+        tool_counts.insert("Read".to_string(), 5u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 10,
+            read_count: 5,
+            write_count: 5,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.50,
+            read_ratio: 0.50,
+            bash_ratio: 0.0,
+            has_doc_writes: true,
+            has_doc_reads: true,
+            unique_file_count: 3,
+            ..base_stats()
+        };
+        // documentation = 0.50 + 0.20 + 0.10 + 0.15 = 0.95
+        // generation    = 0(write≤0.6) + 0(lines<50) + 0.15 + 0.10 + 0.20 = 0.45
+        // gap = 0.50 → signal = 0.95*0.6 + 0.50*0.4 = 0.77; scale(10)=0.92 → conf=0.71
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "documentation",
+            "has_doc_writes=true, has_doc_reads=true, write_ratio=0.5, no bash should be documentation, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 7. Code review: many files, lots of reads, no writes
+    #[test]
+    fn test_code_review_many_files_read_only() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Read".to_string(), 15u32);
+        tool_counts.insert("Grep".to_string(), 3u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 18,
+            read_count: 15,
+            write_count: 0,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 0.83,
+            bash_ratio: 0.0,
+            unique_file_count: 12,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "code_review",
+            "unique_file_count=12, read_count=15, write_count=0 should be code_review, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 8. Iteration: Edit-heavy session with build commands, enough events for scale=1.0.
+    //    The Edit tool is the strongest iteration signal (+0.30).  No test commands keeps
+    //    debugging/testing from competing.  13+ events ensures scale_factor = 1.0.
+    #[test]
+    fn test_iteration_edit_tool_mixed_rw() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Edit".to_string(), 7u32);
+        tool_counts.insert("Read".to_string(), 5u32);
+        tool_counts.insert("Bash".to_string(), 2u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 14,
+            read_count: 5,
+            write_count: 7,
+            bash_count: 2,
+            tool_counts,
+            write_ratio: 0.42,
+            read_ratio: 0.30,
+            bash_ratio: 0.14,
+            has_build_commands: true,
+            unique_file_count: 5,
+            ..base_stats()
+        };
+        // iteration = 0.30(edit>0) + 0.20(0.2<write<0.7) + 0.15(build) + 0.10(total>4) = 0.75
+        // exploration runner_up: bash=0.14 not >0.2 → 0.0; all others low
+        // With 14 events: scale=1.0 → confidence well above 0.60
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "iteration",
+            "Edit-heavy session with build commands should be iteration, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 9. Unclassified: minimal events, all ratios near zero
+    #[test]
+    fn test_unclassified_minimal_events_returns_unclassified() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Read".to_string(), 1u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 1,
+            read_count: 1,
+            write_count: 0,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 1.0,
+            bash_ratio: 0.0,
+            unique_file_count: 1,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert!(
+            result.confidence < 0.6,
+            "single-event session should have confidence < 0.6, got {:.2}",
+            result.confidence
+        );
+        assert_eq!(
+            result.category, "unclassified",
+            "confidence below 0.6 should return 'unclassified', got: {}",
+            result.category
+        );
+    }
+
+    // 10. Evidence non-empty for every classification
+    #[test]
+    fn test_evidence_is_always_non_empty() {
+        let test_cases: Vec<ToolStats> = vec![
+            // generation
+            {
+                let mut tc = HashMap::new();
+                tc.insert("Write".to_string(), 5u32);
+                ToolStats {
+                    total_tool_calls: 5,
+                    write_count: 5,
+                    write_ratio: 1.0,
+                    read_ratio: 0.0,
+                    bash_ratio: 0.0,
+                    tool_counts: tc,
+                    total_lines_changed: 100,
+                    unique_file_count: 5,
+                    ..base_stats()
+                }
+            },
+            // unclassified / minimal
+            base_stats(),
+        ];
+
+        for stats in &test_cases {
+            let result = classify(stats);
+            assert!(
+                !result.evidence.is_empty(),
+                "evidence must never be empty, got empty for category={}",
+                result.category
+            );
+        }
+    }
+
+    // 11. Runner-up is populated when classified
+    #[test]
+    fn test_runner_up_populated_when_classified() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Write".to_string(), 5u32);
+        tool_counts.insert("Read".to_string(), 2u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 10,
+            read_count: 2,
+            write_count: 5,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.71,
+            read_ratio: 0.29,
+            bash_ratio: 0.0,
+            unique_file_count: 6,
+            total_lines_changed: 120,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_ne!(
+            result.category, "unclassified",
+            "this session should be classified"
+        );
+        assert!(
+            result.runner_up_category.is_some(),
+            "runner_up_category must be Some when classified, got None"
+        );
+        assert!(
+            result.runner_up_confidence.is_some(),
+            "runner_up_confidence must be Some when classified, got None"
+        );
+    }
+
+    // 12. Confidence is always in [0.0, 1.0]
+    #[test]
+    fn test_confidence_always_in_range() {
+        let stats_list = vec![
+            base_stats(),
+            read_only_stats(4, &[("Grep", 2), ("Glob", 1)]),
+            {
+                let mut tc = HashMap::new();
+                tc.insert("Bash".to_string(), 10u32);
+                ToolStats {
+                    total_tool_calls: 10,
+                    bash_count: 10,
+                    bash_ratio: 1.0,
+                    has_test_commands: true,
+                    has_errors: true,
+                    tool_counts: tc,
+                    ..base_stats()
+                }
+            },
+        ];
+
+        for stats in &stats_list {
+            let result = classify(stats);
+            assert!(
+                (0.0..=1.0).contains(&result.confidence),
+                "confidence must be in [0.0, 1.0], got {}",
+                result.confidence
+            );
+        }
+    }
+
+    // 13. Method is always "heuristic"
+    #[test]
+    fn test_method_is_always_heuristic() {
+        let result = classify(&base_stats());
+        assert_eq!(result.method, "heuristic");
+    }
+}

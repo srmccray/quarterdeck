@@ -1,4 +1,7 @@
+pub mod classifier;
+pub mod privacy;
 pub mod store;
+pub mod turn_detector;
 pub mod types;
 
 #[cfg(test)]
