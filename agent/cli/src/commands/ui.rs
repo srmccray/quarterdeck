@@ -4,7 +4,7 @@ use anyhow::Result;
 use quarterdeck_core::store::Store;
 
 pub async fn run(data_dir: &Path, port: u16, open: bool) -> Result<()> {
-    let db_path = data_dir.join("quarterdeck.db");
+    let db_path = data_dir.join("agent.db");
 
     if !db_path.exists() {
         anyhow::bail!(
