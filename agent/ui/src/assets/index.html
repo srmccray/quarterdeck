@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Quarterdeck</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 14px;
+    background: #f5f5f5;
+    color: #1a1a1a;
+    min-height: 100vh;
+  }
+
+  header {
+    background: #1a1a2e;
+    color: #fff;
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    height: 48px;
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+
+  header h1 {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+  }
+
+  nav a {
+    color: rgba(255,255,255,0.7);
+    text-decoration: none;
+    font-size: 13px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  nav a:hover, nav a.active {
+    color: #fff;
+    background: rgba(255,255,255,0.1);
+  }
+
+  .main {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 24px 16px;
+  }
+
+  /* Cards / panels */
+  .card {
+    background: #fff;
+    border: 1px solid #e0e0e0;
+    border-radius: 6px;
+    padding: 20px;
+    margin-bottom: 16px;
+  }
+
+  .card h2 {
+    font-size: 15px;
+    font-weight: 600;
+    margin-bottom: 16px;
+    color: #1a1a1a;
+  }
+
+  /* Breadcrumb */
+  .breadcrumb {
+    font-size: 13px;
+    color: #666;
+    margin-bottom: 16px;
+  }
+
+  .breadcrumb span {
+    cursor: pointer;
+    color: #2563eb;
+  }
+
+  .breadcrumb span:hover { text-decoration: underline; }
+
+  /* Tables */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+
+  th {
+    text-align: left;
+    padding: 8px 12px;
+    border-bottom: 2px solid #e0e0e0;
+    color: #555;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  td {
+    padding: 8px 12px;
+    border-bottom: 1px solid #f0f0f0;
+    vertical-align: top;
+  }
+
+  tr:last-child td { border-bottom: none; }
+
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td { background: #f7f7ff; }
+
+  /* Badges */
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .badge-generation    { background: #dbeafe; color: #1e40af; }
+  .badge-iteration     { background: #d1fae5; color: #065f46; }
+  .badge-debugging     { background: #fef3c7; color: #92400e; }
+  .badge-exploration   { background: #f3e8ff; color: #6b21a8; }
+  .badge-context_loading { background: #e0f2fe; color: #075985; }
+  .badge-unclassified  { background: #f3f4f6; color: #6b7280; }
+  .badge-default       { background: #e5e7eb; color: #374151; }
+
+  /* Stats row */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+
+  .stat-box {
+    background: #fff;
+    border: 1px solid #e0e0e0;
+    border-radius: 6px;
+    padding: 14px 16px;
+  }
+
+  .stat-label { font-size: 12px; color: #666; margin-bottom: 4px; }
+  .stat-value { font-size: 22px; font-weight: 600; }
+
+  /* Bar chart */
+  .bar-chart { display: flex; flex-direction: column; gap: 10px; }
+
+  .bar-row { display: flex; align-items: center; gap: 10px; }
+
+  .bar-label { width: 160px; text-align: right; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .bar-track { flex: 1; background: #f0f0f0; border-radius: 4px; height: 18px; overflow: hidden; }
+
+  .bar-fill { height: 100%; border-radius: 4px; background: #2563eb; transition: width 0.3s; }
+
+  .bar-pct { width: 48px; font-size: 12px; color: #555; text-align: right; }
+
+  /* Tool stats grid */
+  .tool-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px;
+    font-size: 13px;
+  }
+
+  .tool-stat-item { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #f0f0f0; }
+  .tool-stat-key { color: #555; }
+  .tool-stat-val { font-weight: 500; }
+
+  /* Evidence list */
+  .evidence-list { list-style: none; padding: 0; }
+  .evidence-list li { padding: 4px 0; font-size: 13px; color: #444; }
+  .evidence-list li::before { content: "• "; color: #999; }
+
+  /* File refs table */
+  .file-refs { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 12px; }
+
+  /* Detail sections */
+  .detail-section { margin-bottom: 20px; }
+  .detail-section h3 { font-size: 13px; font-weight: 600; color: #555; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 10px; border-bottom: 1px solid #e0e0e0; padding-bottom: 6px; }
+
+  /* Loading / error */
+  .loading { color: #888; padding: 24px; text-align: center; }
+  .error-msg { color: #b91c1c; padding: 12px; background: #fef2f2; border-radius: 6px; font-size: 13px; }
+
+  /* Pagination */
+  .pagination { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
+  .pagination button { padding: 4px 12px; border: 1px solid #d1d5db; border-radius: 4px; background: #fff; cursor: pointer; }
+  .pagination button:hover:not(:disabled) { background: #f9fafb; }
+  .pagination button:disabled { opacity: 0.4; cursor: default; }
+  .pagination .page-info { color: #555; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Quarterdeck</h1>
+  <nav id="nav">
+    <a data-view="sessions" class="active">Sessions</a>
+    <a data-view="summary">Summary</a>
+  </nav>
+</header>
+
+<div class="main" id="app">
+  <div class="loading">Loading...</div>
+</div>
+
+<script>
+// ── State ──────────────────────────────────────────────────────────────────────
+
+const state = {
+  view: 'sessions',         // 'sessions' | 'turns' | 'turn-detail' | 'summary'
+  sessions: null,           // cached list
+  sessionTotal: 0,
+  sessionPage: 1,
+  sessionPageSize: 20,
+  selectedSession: null,    // full session object
+  turns: null,              // cached turns for selected session
+  selectedTurn: null,       // full turn object
+  fileRefs: null,           // file refs for selected turn
+  stats: null,              // overview stats
+  categories: null,         // category stats
+};
+
+// ── Navigation ─────────────────────────────────────────────────────────────────
+
+document.getElementById('nav').addEventListener('click', e => {
+  const a = e.target.closest('a[data-view]');
+  if (!a) return;
+  e.preventDefault();
+  const view = a.dataset.view;
+  if (view === 'sessions') {
+    navigate('sessions');
+  } else if (view === 'summary') {
+    navigate('summary');
+  }
+});
+
+function navigate(view, extra = {}) {
+  state.view = view;
+  Object.assign(state, extra);
+  updateNavActive();
+  render();
+}
+
+function updateNavActive() {
+  const topView = ['sessions', 'summary'].includes(state.view) ? state.view : 'sessions';
+  document.querySelectorAll('nav a').forEach(a => {
+    a.classList.toggle('active', a.dataset.view === topView);
+  });
+}
+
+// ── Render dispatcher ─────────────────────────────────────────────────────────
+
+function render() {
+  const app = document.getElementById('app');
+  switch (state.view) {
+    case 'sessions':    renderSessions(app); break;
+    case 'turns':       renderTurns(app); break;
+    case 'turn-detail': renderTurnDetail(app); break;
+    case 'summary':     renderSummary(app); break;
+    default:            app.innerHTML = '<p>Unknown view</p>';
+  }
+}
+
+// ── API helpers ───────────────────────────────────────────────────────────────
+
+async function apiFetch(path) {
+  const resp = await fetch(path);
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => ({ error: resp.statusText }));
+    throw new Error(body.error || resp.statusText);
+  }
+  return resp.json();
+}
+
+function showLoading(el) {
+  el.innerHTML = '<div class="loading">Loading...</div>';
+}
+
+function showError(el, msg) {
+  el.innerHTML = `<div class="error-msg">Error: ${escHtml(msg)}</div>`;
+}
+
+// ── Sessions view ─────────────────────────────────────────────────────────────
+
+async function renderSessions(app) {
+  showLoading(app);
+  try {
+    const offset = (state.sessionPage - 1) * state.sessionPageSize;
+    const data = await apiFetch(`/api/sessions?limit=${state.sessionPageSize}&offset=${offset}`);
+    state.sessions = data.sessions;
+    state.sessionTotal = data.total;
+    app.innerHTML = buildSessionsHTML(data);
+    bindSessionRowClicks(app);
+    bindPaginationClicks(app);
+  } catch (err) {
+    showError(app, err.message);
+  }
+}
+
+function buildSessionsHTML(data) {
+  const rows = (data.sessions || []).map(s => {
+    const sid = escHtml(s.id.slice(0, 8) + '…');
+    const src = escHtml(s.source || '');
+    const started = s.started_at ? new Date(s.started_at).toLocaleString() : '—';
+    const turns = s.turn_count ?? 0;
+    const dom = s.classification_summary?.dominant_category || 'unclassified';
+    const badge = categoryBadge(dom);
+    const status = s.ended_at ? 'ended' : 'active';
+    return `<tr class="clickable" data-session-id="${escHtml(s.id)}">
+      <td><code title="${escHtml(s.id)}">${sid}</code></td>
+      <td>${escHtml(src)}</td>
+      <td>${escHtml(started)}</td>
+      <td>${turns}</td>
+      <td>${badge}</td>
+      <td>${escHtml(status)}</td>
+    </tr>`;
+  }).join('');
+
+  const totalPages = Math.ceil(data.total / state.sessionPageSize);
+  const paginationHTML = data.total > state.sessionPageSize ? `
+    <div class="pagination">
+      <button id="btn-prev" ${state.sessionPage <= 1 ? 'disabled' : ''}>&#8592; Prev</button>
+      <span class="page-info">Page ${state.sessionPage} of ${totalPages} (${data.total} total)</span>
+      <button id="btn-next" ${state.sessionPage >= totalPages ? 'disabled' : ''}>Next &#8594;</button>
+    </div>` : '';
+
+  return `<div class="card">
+    <h2>Sessions</h2>
+    <table>
+      <thead><tr>
+        <th>ID</th><th>Source</th><th>Started</th><th>Turns</th><th>Classification</th><th>Status</th>
+      </tr></thead>
+      <tbody>${rows || '<tr><td colspan="6" style="text-align:center;color:#888;padding:24px">No sessions yet</td></tr>'}</tbody>
+    </table>
+    ${paginationHTML}
+  </div>`;
+}
+
+function bindSessionRowClicks(app) {
+  app.querySelectorAll('tr[data-session-id]').forEach(row => {
+    row.addEventListener('click', async () => {
+      const id = row.dataset.sessionId;
+      await loadSessionAndNavigate(id);
+    });
+  });
+}
+
+function bindPaginationClicks(app) {
+  const prev = app.querySelector('#btn-prev');
+  const next = app.querySelector('#btn-next');
+  if (prev) prev.addEventListener('click', () => {
+    state.sessionPage--;
+    navigate('sessions');
+  });
+  if (next) next.addEventListener('click', () => {
+    state.sessionPage++;
+    navigate('sessions');
+  });
+}
+
+async function loadSessionAndNavigate(id) {
+  const app = document.getElementById('app');
+  showLoading(app);
+  try {
+    const [sessionData, turnsData] = await Promise.all([
+      apiFetch(`/api/sessions/${id}`),
+      apiFetch(`/api/sessions/${id}/turns`),
+    ]);
+    state.selectedSession = sessionData.session;
+    state.turns = turnsData.turns;
+    navigate('turns');
+  } catch (err) {
+    showError(app, err.message);
+  }
+}
+
+// ── Turn timeline view ────────────────────────────────────────────────────────
+
+function renderTurns(app) {
+  const session = state.selectedSession;
+  const turns = state.turns || [];
+
+  const rows = turns.map(t => {
+    const cls = t.classification;
+    const badge = cls ? categoryBadge(cls.category_id) : categoryBadge('unclassified');
+    const confidence = cls ? `${(cls.confidence * 100).toFixed(0)}%` : '—';
+    const tools = t.tool_stats?.total_tool_calls ?? 0;
+    const writes = t.tool_stats?.write_ratio != null ? `${(t.tool_stats.write_ratio * 100).toFixed(0)}%w` : '';
+    const files = t.tool_stats?.unique_file_count ?? 0;
+    const dur = t.duration_ms != null ? `${(t.duration_ms / 1000).toFixed(1)}s` : '—';
+    return `<tr class="clickable" data-turn-id="${escHtml(t.id)}">
+      <td>${t.ordinal}</td>
+      <td>${badge}</td>
+      <td>${confidence}</td>
+      <td>${tools} calls${writes ? ' · ' + escHtml(writes) : ''}</td>
+      <td>${files} files</td>
+      <td>${escHtml(dur)}</td>
+    </tr>`;
+  }).join('');
+
+  app.innerHTML = `
+    <div class="breadcrumb">
+      <span id="bc-sessions">Sessions</span> / ${escHtml(session.session_key || session.id.slice(0, 8))}
+    </div>
+    <div class="card" style="margin-bottom:12px">
+      <div style="display:flex;gap:32px;flex-wrap:wrap;font-size:13px">
+        <div><span style="color:#555">Source:</span> ${escHtml(session.source)}</div>
+        ${session.branch ? `<div><span style="color:#555">Branch:</span> ${escHtml(session.branch)}</div>` : ''}
+        ${session.cwd ? `<div><span style="color:#555">CWD:</span> <code>${escHtml(session.cwd)}</code></div>` : ''}
+        <div><span style="color:#555">Active:</span> ${formatSeconds(session.active_seconds)}</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Turns (${turns.length})</h2>
+      <table>
+        <thead><tr>
+          <th>#</th><th>Classification</th><th>Confidence</th><th>Tools</th><th>Files</th><th>Duration</th>
+        </tr></thead>
+        <tbody>${rows || '<tr><td colspan="6" style="text-align:center;color:#888;padding:24px">No turns</td></tr>'}</tbody>
+      </table>
+    </div>`;
+
+  app.querySelector('#bc-sessions').addEventListener('click', () => navigate('sessions'));
+
+  app.querySelectorAll('tr[data-turn-id]').forEach(row => {
+    row.addEventListener('click', async () => {
+      const id = row.dataset.turnId;
+      await loadTurnDetail(id);
+    });
+  });
+}
+
+async function loadTurnDetail(turnId) {
+  const app = document.getElementById('app');
+  showLoading(app);
+  try {
+    const [turnData, refsData] = await Promise.all([
+      apiFetch(`/api/turns/${turnId}`),
+      apiFetch(`/api/turns/${turnId}/file-references`),
+    ]);
+    state.selectedTurn = turnData.turn;
+    state.fileRefs = refsData.file_references;
+    navigate('turn-detail');
+  } catch (err) {
+    showError(app, err.message);
+  }
+}
+
+// ── Turn detail view ──────────────────────────────────────────────────────────
+
+function renderTurnDetail(app) {
+  const turn = state.selectedTurn;
+  const session = state.selectedSession;
+  const refs = state.fileRefs || [];
+  const ts = turn.tool_stats || {};
+  const cls = turn.classification;
+
+  // Tool stats pairs
+  const toolStatRows = [
+    ['Total tool calls', ts.total_tool_calls ?? 0],
+    ['Write ratio', ts.write_ratio != null ? `${(ts.write_ratio * 100).toFixed(1)}%` : '—'],
+    ['Read ratio', ts.read_ratio != null ? `${(ts.read_ratio * 100).toFixed(1)}%` : '—'],
+    ['Bash ratio', ts.bash_ratio != null ? `${(ts.bash_ratio * 100).toFixed(1)}%` : '—'],
+    ['Unique files', ts.unique_file_count ?? 0],
+    ['Lines changed', ts.total_lines_changed ?? 0],
+    ['Has test commands', ts.has_test_commands ? 'yes' : 'no'],
+    ['Has build commands', ts.has_build_commands ? 'yes' : 'no'],
+  ];
+
+  // Tool counts breakdown
+  const toolCountEntries = Object.entries(ts.tool_counts || {});
+  const toolCountRows = toolCountEntries.map(([k, v]) =>
+    `<div class="tool-stat-item"><span class="tool-stat-key">${escHtml(k)}</span><span class="tool-stat-val">${v}</span></div>`
+  ).join('');
+
+  const toolStatsHTML = toolStatRows.map(([k, v]) =>
+    `<div class="tool-stat-item"><span class="tool-stat-key">${escHtml(k)}</span><span class="tool-stat-val">${escHtml(String(v))}</span></div>`
+  ).join('');
+
+  // Classification block
+  const clsHTML = cls ? `
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
+      ${categoryBadge(cls.category_id)}
+      <span style="font-size:13px;color:#555">${(cls.confidence * 100).toFixed(1)}% confidence · ${escHtml(cls.method)}</span>
+    </div>
+    ${cls.runner_up_category_id ? `<div style="font-size:12px;color:#888;margin-bottom:8px">Runner-up: ${categoryBadge(cls.runner_up_category_id)} ${(cls.runner_up_confidence * 100).toFixed(1)}%</div>` : ''}
+    ${cls.evidence && cls.evidence.length ? `
+      <ul class="evidence-list">
+        ${cls.evidence.map(e => `<li>${escHtml(e)}</li>`).join('')}
+      </ul>` : '<p style="font-size:13px;color:#888">No evidence recorded.</p>'}
+  ` : '<p style="font-size:13px;color:#888">No classification.</p>';
+
+  // File refs table
+  const refsHTML = refs.length ? `
+    <table class="file-refs">
+      <thead><tr><th>Path</th><th>Tool</th><th>Action</th><th>Lines</th></tr></thead>
+      <tbody>${refs.map(r => `<tr>
+        <td>${escHtml(r.path_cleartext || r.path_hash)}</td>
+        <td>${escHtml(r.tool_name)}</td>
+        <td>${escHtml(r.action)}</td>
+        <td>${r.lines_changed != null ? r.lines_changed : '—'}</td>
+      </tr>`).join('')}</tbody>
+    </table>` : '<p style="font-size:13px;color:#888">No file references recorded.</p>';
+
+  const started = turn.started_at ? new Date(turn.started_at).toLocaleString() : '—';
+  const dur = turn.duration_ms != null ? `${(turn.duration_ms / 1000).toFixed(1)}s` : '—';
+
+  app.innerHTML = `
+    <div class="breadcrumb">
+      <span id="bc-sessions">Sessions</span> /
+      <span id="bc-turns">${escHtml(session?.session_key || session?.id?.slice(0, 8) || 'session')}</span> /
+      Turn ${turn.ordinal}
+    </div>
+    <div class="card">
+      <div style="display:flex;gap:32px;flex-wrap:wrap;font-size:13px;margin-bottom:16px">
+        <div><span style="color:#555">Started:</span> ${escHtml(started)}</div>
+        <div><span style="color:#555">Duration:</span> ${escHtml(dur)}</div>
+        <div><span style="color:#555">Events:</span> ${turn.event_count}</div>
+      </div>
+
+      <div class="detail-section">
+        <h3>Classification</h3>
+        ${clsHTML}
+      </div>
+
+      <div class="detail-section">
+        <h3>Tool Stats</h3>
+        <div class="tool-stats-grid">${toolStatsHTML}</div>
+        ${toolCountRows ? `<div style="margin-top:10px"><div style="font-size:12px;color:#888;margin-bottom:6px">Tool breakdown</div><div class="tool-stats-grid">${toolCountRows}</div></div>` : ''}
+      </div>
+
+      <div class="detail-section">
+        <h3>File References (${refs.length})</h3>
+        ${refsHTML}
+      </div>
+    </div>`;
+
+  app.querySelector('#bc-sessions').addEventListener('click', () => navigate('sessions'));
+  app.querySelector('#bc-turns').addEventListener('click', () => {
+    if (state.selectedSession) navigate('turns');
+    else navigate('sessions');
+  });
+}
+
+// ── Summary view ──────────────────────────────────────────────────────────────
+
+async function renderSummary(app) {
+  showLoading(app);
+  try {
+    const [overviewData, catData] = await Promise.all([
+      apiFetch('/api/stats/overview'),
+      apiFetch('/api/stats/categories'),
+    ]);
+    state.stats = overviewData;
+    state.categories = catData.categories;
+    app.innerHTML = buildSummaryHTML(overviewData, catData.categories || []);
+  } catch (err) {
+    showError(app, err.message);
+  }
+}
+
+function buildSummaryHTML(overview, categories) {
+  const classifiedPct = overview.turn_count > 0
+    ? ((overview.classified_count / overview.turn_count) * 100).toFixed(1)
+    : '0';
+
+  const stats = [
+    ['Sessions', overview.session_count],
+    ['Turns', overview.turn_count],
+    ['Classified', `${overview.classified_count} (${classifiedPct}%)`],
+    ['Unclassified', overview.unclassified_count],
+    ['Active Time', formatSeconds(overview.total_active_seconds)],
+    ['Unique Files', overview.unique_file_count],
+  ];
+
+  const statsHTML = stats.map(([label, value]) => `
+    <div class="stat-box">
+      <div class="stat-label">${escHtml(label)}</div>
+      <div class="stat-value">${escHtml(String(value))}</div>
+    </div>`).join('');
+
+  const barsHTML = categories.length ? categories.map(c => `
+    <div class="bar-row">
+      <div class="bar-label" title="${escHtml(c.label)}">${escHtml(c.label)}</div>
+      <div class="bar-track">
+        <div class="bar-fill" style="width:${c.pct.toFixed(1)}%;background:${categoryColor(c.id)}"></div>
+      </div>
+      <div class="bar-pct">${c.pct.toFixed(1)}%</div>
+    </div>`).join('')
+    : '<p style="font-size:13px;color:#888">No classifications yet.</p>';
+
+  return `
+    <div class="card">
+      <h2>Overview — last ${overview.period_days} days</h2>
+      <div class="stats-grid">${statsHTML}</div>
+    </div>
+    <div class="card">
+      <h2>Classification Distribution</h2>
+      <div class="bar-chart">${barsHTML}</div>
+    </div>`;
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function categoryBadge(categoryId) {
+  const cls = `badge badge-${CSS.escape(categoryId)}`;
+  const label = categoryLabel(categoryId);
+  // Fall back to badge-default class via CSS if specific class not found
+  return `<span class="${cls}" style="background:${categoryColor(categoryId)};color:${categoryTextColor(categoryId)}">${escHtml(label)}</span>`;
+}
+
+const CATEGORY_COLORS = {
+  generation:      { bg: '#dbeafe', fg: '#1e40af' },
+  iteration:       { bg: '#d1fae5', fg: '#065f46' },
+  debugging:       { bg: '#fef3c7', fg: '#92400e' },
+  exploration:     { bg: '#f3e8ff', fg: '#6b21a8' },
+  context_loading: { bg: '#e0f2fe', fg: '#075985' },
+  unclassified:    { bg: '#f3f4f6', fg: '#6b7280' },
+};
+
+function categoryColor(id) {
+  return (CATEGORY_COLORS[id] || { bg: '#e5e7eb' }).bg;
+}
+
+function categoryTextColor(id) {
+  return (CATEGORY_COLORS[id] || { fg: '#374151' }).fg;
+}
+
+function categoryLabel(id) {
+  const labels = {
+    generation:      'Generation',
+    iteration:       'Iteration',
+    debugging:       'Debugging',
+    exploration:     'Exploration',
+    context_loading: 'Context Loading',
+    unclassified:    'Unclassified',
+  };
+  return labels[id] || id.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatSeconds(s) {
+  if (!s) return '0s';
+  s = Math.round(s);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+function escHtml(str) {
+  if (str == null) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// ── Boot ──────────────────────────────────────────────────────────────────────
+
+render();
+</script>
+</body>
+</html>

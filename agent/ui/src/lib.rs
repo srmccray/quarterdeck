@@ -1,8 +1,8 @@
 //! Local web UI — Axum router with read-only JSON API endpoints.
 //!
 //! All routes are unauthenticated (local-only, Phase 1). The SPA fallback
-//! serves `index.html` for every non-API route so the React SPA can handle
-//! client-side routing.
+//! serves embedded static assets from `src/assets/`, falling back to
+//! `index.html` for unknown paths so the SPA can handle client-side routing.
 
 use std::sync::Arc;
 
@@ -13,9 +13,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
 
 use quarterdeck_core::store::Store;
+
+static ASSETS: Dir = include_dir!("$CARGO_MANIFEST_DIR/src/assets");
 
 // ── Shared state ──────────────────────────────────────────────────────────────
 
@@ -34,8 +37,66 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/turns/{id}/file-references", get(handlers::list_file_references))
         .route("/api/stats/overview", get(handlers::stats_overview))
         .route("/api/stats/categories", get(handlers::stats_categories))
-        .fallback(handlers::spa_handler)
+        .fallback(serve_asset)
         .with_state(state)
+}
+
+// ── Server entry point ────────────────────────────────────────────────────────
+
+/// Start the UI server and block until a Ctrl-C signal is received.
+///
+/// This is the public entry point used by the `quarterdeck ui` CLI command.
+/// Callers do not need to depend on `axum` directly.
+pub async fn serve(store: quarterdeck_core::store::Store, port: u16) -> anyhow::Result<()> {
+    use std::net::SocketAddr;
+
+    let state = Arc::new(AppState { store });
+    let app = router(state);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            tokio::signal::ctrl_c().await.ok();
+            println!("\nShutting down...");
+        })
+        .await?;
+
+    Ok(())
+}
+
+// ── Static asset fallback ─────────────────────────────────────────────────────
+
+async fn serve_asset(uri: axum::http::Uri) -> impl IntoResponse {
+    let raw_path = uri.path().trim_start_matches('/');
+    let path = if raw_path.is_empty() { "index.html" } else { raw_path };
+
+    match ASSETS.get_file(path) {
+        Some(file) => {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, mime.as_ref().to_owned())],
+                file.contents().to_vec(),
+            )
+                .into_response()
+        }
+        None => {
+            // SPA routing: serve index.html for all unknown paths.
+            let index = ASSETS
+                .get_file("index.html")
+                .expect("index.html must be present in assets");
+            (
+                StatusCode::OK,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/html; charset=utf-8".to_owned(),
+                )],
+                index.contents().to_vec(),
+            )
+                .into_response()
+        }
+    }
 }
 
 // ── Error type ────────────────────────────────────────────────────────────────
@@ -381,27 +442,6 @@ pub(crate) mod handlers {
             "categories": cat_responses,
         });
         Ok(axum::Json(body))
-    }
-
-    // ── SPA fallback ──────────────────────────────────────────────────────────
-
-    pub async fn spa_handler() -> impl IntoResponse {
-        // Phase 1: SPA assets are not yet embedded. Return a minimal HTML page
-        // that indicates the UI is not yet built.
-        let html = r#"<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8"><title>Quarterdeck</title></head>
-<body>
-<h1>Quarterdeck</h1>
-<p>API is running. The local web UI will be embedded in a future task.</p>
-<p>API endpoints: <code>/api/sessions</code>, <code>/api/stats/overview</code></p>
-</body>
-</html>"#;
-        (
-            StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            html,
-        )
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────

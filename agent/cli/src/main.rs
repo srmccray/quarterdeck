@@ -90,7 +90,11 @@ enum Commands {
 
     /// Launch local web UI on localhost:9400
     Ui {
-        /// Open browser automatically
+        /// Port to listen on
+        #[arg(long, default_value_t = 9400)]
+        port: u16,
+
+        /// Open browser automatically after starting
         #[arg(long)]
         open: bool,
     },
@@ -133,9 +137,9 @@ async fn main() -> Result<()> {
             let data_dir = resolve_data_dir(cli.data_dir)?;
             commands::pause::run_resume(&data_dir).await
         }
-        Commands::Ui { open: _ } => {
-            eprintln!("ui command not yet implemented");
-            std::process::exit(1);
+        Commands::Ui { port, open } => {
+            let data_dir = resolve_data_dir(cli.data_dir)?;
+            commands::ui::run(&data_dir, port, open).await
         }
     }
 }
