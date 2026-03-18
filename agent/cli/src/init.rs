@@ -180,7 +180,15 @@ pub fn install_claude_code_hooks(settings_path: &Path) -> Result<()> {
         Value::Object(serde_json::Map::new())
     };
 
-    // Navigate to / create the "hooks" object.
+    // Claude Code settings.json nests hook events inside a "hooks" wrapper key.
+    // Each event key maps to an array of hook definitions with "matcher" and "hooks".
+    //
+    // Correct format:
+    // {
+    //   "hooks": {
+    //     "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "..." }] }]
+    //   }
+    // }
     let hooks = settings
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("settings.json root is not a JSON object"))?
@@ -192,13 +200,14 @@ pub fn install_claude_code_hooks(settings_path: &Path) -> Result<()> {
     for (hook_type, subcommand) in HOOK_TYPES {
         let command = hook_command(&binary_path, subcommand);
 
-        // Build the nested hook entry:
-        // { "hooks": [{ "type": "command", "command": "<command>" }] }
+        // Build the hook entry per Claude Code's settings format:
+        // { "matcher": "*", "hooks": [{ "type": "command", "command": "<command>" }] }
         let entry = serde_json::json!({
+            "matcher": "*",
             "hooks": [{ "type": "command", "command": command }]
         });
 
-        // Ensure the hook type key maps to an array.
+        // Ensure the hook type key maps to an array inside "hooks".
         let arr = hooks
             .entry(*hook_type)
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -207,8 +216,22 @@ pub fn install_claude_code_hooks(settings_path: &Path) -> Result<()> {
                 anyhow::anyhow!("settings.json hooks.{hook_type} is not an array")
             })?;
 
-        // Idempotency: don't add duplicate entries.
-        if !arr.iter().any(|v| v == &entry) {
+        // Idempotency: don't add duplicate entries (match on command string).
+        let already_installed = arr.iter().any(|v| {
+            v["hooks"]
+                .as_array()
+                .map(|hooks| {
+                    hooks.iter().any(|h| {
+                        h["command"]
+                            .as_str()
+                            .map(|c| c.contains("quarterdeck"))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false)
+        });
+
+        if !already_installed {
             arr.push(entry);
         }
     }
@@ -310,7 +333,13 @@ mod tests {
         for (hook_type, _) in HOOK_TYPES {
             assert!(
                 hooks.contains_key(*hook_type),
-                "settings.json should contain hook type: {hook_type}"
+                "settings.json hooks should contain hook type: {hook_type}"
+            );
+            // Verify matcher field is present
+            let arr = value["hooks"][hook_type].as_array().expect("array");
+            assert!(
+                arr[0]["matcher"].as_str() == Some("*"),
+                "hook entry should have matcher: '*'"
             );
         }
     }
@@ -327,7 +356,7 @@ mod tests {
             "model": "claude-opus-4-5",
             "hooks": {
                 "PostToolUse": [
-                    { "hooks": [{ "type": "command", "command": "my-existing-hook" }] }
+                    { "matcher": "*", "hooks": [{ "type": "command", "command": "my-existing-hook" }] }
                 ]
             }
         });
