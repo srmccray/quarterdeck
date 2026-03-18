@@ -441,6 +441,18 @@ impl TurnAccumulator {
             .await
             .context("upserting implicit session")?;
 
+        // Read back the persisted session to pick up the original started_at.
+        // The upsert above does NOT update started_at on conflict, so the
+        // stored value reflects the true session start from the first process.
+        // Using `event.occurred_at` as the fallback keeps the existing behaviour
+        // for sessions that were never explicitly started (e.g. mid-session capture).
+        let stored_started_at = self
+            .store
+            .get_session(&session_id)
+            .await
+            .context("reading session for started_at hydration")?
+            .and_then(|s| s.started_at);
+
         // Hydrate open turn from DB — handles the case where UserPromptSubmit
         // was processed in a previous process invocation.
         let open_turn = if let Some(turn) =
@@ -487,7 +499,7 @@ impl TurnAccumulator {
                 next_ordinal,
                 compact_count: 0,
                 event_count: 0,
-                started_at: Some(event.occurred_at),
+                started_at: stored_started_at.or(Some(event.occurred_at)),
                 branch: event.branch.clone(),
                 cwd: Some(event.cwd.clone()),
                 source: event.source.clone(),
@@ -1356,6 +1368,366 @@ mod tests {
             turns[0].tool_stats.unique_file_count, 1,
             "unique_file_count should be 1 even though the file was read in two separate processes"
         );
+    }
+
+    // ── Helper: session_start_event with explicit branch/cwd ─────────────────
+
+    fn session_start_event_full(key: &str, source: &str, branch: &str, cwd: &str) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("{source}-{key}-SessionStart-0"),
+            source: source.to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionStart,
+            occurred_at: Utc::now(),
+            payload: CoreEventPayload::SessionStart(SessionStartPayload { model: None }),
+            branch: Some(branch.to_string()),
+            cwd: cwd.to_string(),
+        }
+    }
+
+    fn user_prompt_event_full(key: &str, source: &str, cwd: &str, text: &str, offset_ms: i64) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("{source}-{key}-UserPromptSubmit-{offset_ms}"),
+            source: source.to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
+            payload: CoreEventPayload::UserPromptSubmit(
+                crate::types::UserPromptSubmitPayload {
+                    prompt_text: text.to_string(),
+                    token_count: None,
+                },
+            ),
+            branch: Some("main".to_string()),
+            cwd: cwd.to_string(),
+        }
+    }
+
+    fn post_tool_use_read(key: &str, source: &str, cwd: &str, path: &str, offset_ms: i64) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("{source}-{key}-PostToolUse-Read-{path}-{offset_ms}"),
+            source: source.to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::PostToolUse,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
+            payload: CoreEventPayload::PostToolUse(PostToolUsePayload {
+                tool_name: "Read".to_string(),
+                tool_use_id: None,
+                file_references: vec![FileReference {
+                    path: path.to_string(),
+                    action: FileAction::Read,
+                    lines_changed: None,
+                }],
+                lines_added: None,
+                lines_removed: None,
+                bash_command: None,
+                succeeded: true,
+                has_errors: false,
+                result_summary: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: cwd.to_string(),
+        }
+    }
+
+    fn post_tool_use_edit(key: &str, source: &str, cwd: &str, path: &str, lines_changed: i32, offset_ms: i64) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("{source}-{key}-PostToolUse-Edit-{path}-{offset_ms}"),
+            source: source.to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::PostToolUse,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
+            payload: CoreEventPayload::PostToolUse(PostToolUsePayload {
+                tool_name: "Edit".to_string(),
+                tool_use_id: None,
+                file_references: vec![FileReference {
+                    path: path.to_string(),
+                    action: FileAction::Write,
+                    lines_changed: Some(lines_changed),
+                }],
+                lines_added: Some(lines_changed),
+                lines_removed: None,
+                bash_command: None,
+                succeeded: true,
+                has_errors: false,
+                result_summary: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: cwd.to_string(),
+        }
+    }
+
+    fn post_tool_use_bash(key: &str, source: &str, cwd: &str, cmd: &str, offset_ms: i64) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("{source}-{key}-PostToolUse-Bash-{offset_ms}"),
+            source: source.to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::PostToolUse,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
+            payload: CoreEventPayload::PostToolUse(PostToolUsePayload {
+                tool_name: "Bash".to_string(),
+                tool_use_id: None,
+                file_references: vec![],
+                lines_added: None,
+                lines_removed: None,
+                bash_command: Some(cmd.to_string()),
+                succeeded: true,
+                has_errors: false,
+                result_summary: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: cwd.to_string(),
+        }
+    }
+
+    fn post_tool_use_write(key: &str, source: &str, cwd: &str, path: &str, offset_ms: i64) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("{source}-{key}-PostToolUse-Write-{path}-{offset_ms}"),
+            source: source.to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::PostToolUse,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
+            payload: CoreEventPayload::PostToolUse(PostToolUsePayload {
+                tool_name: "Write".to_string(),
+                tool_use_id: None,
+                file_references: vec![FileReference {
+                    path: path.to_string(),
+                    action: FileAction::Write,
+                    lines_changed: Some(20),
+                }],
+                lines_added: Some(20),
+                lines_removed: None,
+                bash_command: None,
+                succeeded: true,
+                has_errors: false,
+                result_summary: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: cwd.to_string(),
+        }
+    }
+
+    fn session_end_event_full(key: &str, source: &str, cwd: &str, offset_ms: i64) -> CoreEvent {
+        CoreEvent {
+            idempotency_key: format!("{source}-{key}-SessionEnd-{offset_ms}"),
+            source: source.to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(offset_ms),
+            payload: CoreEventPayload::SessionEnd(SessionEndPayload { total_turns: Some(2) }),
+            branch: Some("main".to_string()),
+            cwd: cwd.to_string(),
+        }
+    }
+
+    /// End-to-end pipeline test across simulated process boundaries.
+    ///
+    /// Simulates a realistic two-turn Claude Code session:
+    ///
+    ///   Turn 1: "Fix the auth bug"
+    ///     - PostToolUse(Read)  /project/src/auth.rs
+    ///     - PostToolUse(Edit)  /project/src/auth.rs
+    ///     - PostToolUse(Bash)  cargo test
+    ///
+    ///   Turn 2: "Add a test for it"
+    ///     - PostToolUse(Write) /project/tests/auth_test.rs
+    ///
+    /// Each event is processed by a FRESH TurnAccumulator (same underlying store)
+    /// to simulate the real cross-process reality of Claude Code hooks.
+    #[tokio::test]
+    async fn test_e2e_pipeline_across_process_boundaries() {
+        use crate::classifier;
+
+        let key = "e2e-auth-session";
+        let src = "claude-code";
+        let cwd = "/project";
+        let auth_rs = "/project/src/auth.rs";
+        let auth_test_rs = "/project/tests/auth_test.rs";
+
+        // Use offsets spanning several seconds so that active_seconds > 0 after
+        // num_seconds() truncation.  Each step is separated by 5 000 ms.
+        // ── Step 1: Process 1 — SessionStart + UserPromptSubmit + PostToolUse(Read)
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        acc.process_event(&session_start_event_full(key, src, "main", cwd))
+            .await
+            .expect("SessionStart");
+        acc.process_event(&user_prompt_event_full(key, src, cwd, "Fix the auth bug", 1_000))
+            .await
+            .expect("UserPromptSubmit turn 1");
+        acc.process_event(&post_tool_use_read(key, src, cwd, auth_rs, 2_000))
+            .await
+            .expect("PostToolUse Read");
+
+        // ── Step 2: Process 2 — PostToolUse(Edit)
+        let store = acc.store;
+        let mut acc = TurnAccumulator::new(store);
+        acc.process_event(&post_tool_use_edit(key, src, cwd, auth_rs, 10, 3_000))
+            .await
+            .expect("PostToolUse Edit");
+
+        // ── Step 3: Process 3 — PostToolUse(Bash)
+        let store = acc.store;
+        let mut acc = TurnAccumulator::new(store);
+        acc.process_event(&post_tool_use_bash(key, src, cwd, "cargo test", 4_000))
+            .await
+            .expect("PostToolUse Bash");
+
+        // ── Step 4: Process 4 — UserPromptSubmit (closes turn 1, opens turn 2)
+        let store = acc.store;
+        let mut acc = TurnAccumulator::new(store);
+        acc.process_event(&user_prompt_event_full(key, src, cwd, "Add a test for it", 5_000))
+            .await
+            .expect("UserPromptSubmit turn 2");
+
+        // ── Step 5: Process 5 — PostToolUse(Write)
+        let store = acc.store;
+        let mut acc = TurnAccumulator::new(store);
+        acc.process_event(&post_tool_use_write(key, src, cwd, auth_test_rs, 6_000))
+            .await
+            .expect("PostToolUse Write");
+
+        // ── Step 6: Process 6 — SessionEnd
+        let store = acc.store;
+        let mut acc = TurnAccumulator::new(store);
+        acc.process_event(&session_end_event_full(key, src, cwd, 10_000))
+            .await
+            .expect("SessionEnd");
+
+        // ── All assertions use the store from the final accumulator ──────────
+
+        // Session-level assertions.
+        let sessions = acc.store.list_sessions(10, 0).await.expect("list sessions");
+        assert_eq!(sessions.len(), 1, "exactly 1 session");
+        let session = &sessions[0];
+        assert_eq!(session.session_key, key, "session_key matches");
+        assert_eq!(session.source, src, "source is claude-code");
+        assert_eq!(session.branch.as_deref(), Some("main"), "branch is main");
+        assert_eq!(session.cwd.as_deref(), Some(cwd), "cwd is /project");
+        assert_eq!(session.turn_count, 2, "session has 2 turns");
+        assert!(session.active_seconds > 0, "active_seconds should be > 0");
+
+        // Turn-level assertions.
+        let turns = acc
+            .store
+            .get_turns_for_session(&session.id)
+            .await
+            .expect("get turns");
+        assert_eq!(turns.len(), 2, "exactly 2 turns");
+
+        // Turn 1 — Read + Edit + Bash = 3 tool calls.
+        let turn1 = &turns[0];
+        assert_eq!(turn1.ordinal, 1, "turn 1 ordinal");
+        assert_eq!(
+            turn1.event_count, 3,
+            "turn 1 event_count should be 3 (Read + Edit + Bash)"
+        );
+        assert!(
+            turn1.duration_ms.is_some() && turn1.duration_ms.unwrap() > 0,
+            "turn 1 duration_ms should be > 0 after close"
+        );
+        let s1 = &turn1.tool_stats;
+        assert_eq!(s1.total_tool_calls, 3, "turn 1: 3 total tool calls");
+        assert_eq!(s1.read_count, 1, "turn 1: read_count = 1");
+        assert_eq!(s1.write_count, 1, "turn 1: write_count = 1 (Edit counts as write)");
+        assert_eq!(s1.bash_count, 1, "turn 1: bash_count = 1");
+        assert!(s1.has_test_commands, "turn 1: cargo test sets has_test_commands");
+        assert_eq!(
+            s1.unique_file_count, 1,
+            "turn 1: unique_file_count = 1 (auth.rs read and edited, same file)"
+        );
+
+        // Turn 2 — Write = 1 tool call.
+        let turn2 = &turns[1];
+        assert_eq!(turn2.ordinal, 2, "turn 2 ordinal");
+        assert_eq!(turn2.event_count, 1, "turn 2 event_count should be 1 (Write)");
+        let s2 = &turn2.tool_stats;
+        assert_eq!(s2.total_tool_calls, 1, "turn 2: 1 total tool call");
+        assert_eq!(s2.write_count, 1, "turn 2: write_count = 1");
+
+        // File reference assertions — at least 2 distinct file paths across both turns.
+        let refs1 = acc
+            .store
+            .get_file_references_for_turn(&turn1.id)
+            .await
+            .expect("file refs turn 1");
+        let refs2 = acc
+            .store
+            .get_file_references_for_turn(&turn2.id)
+            .await
+            .expect("file refs turn 2");
+
+        let paths1: std::collections::HashSet<_> = refs1
+            .iter()
+            .filter_map(|r| r.path_cleartext.as_deref())
+            .collect();
+        let paths2: std::collections::HashSet<_> = refs2
+            .iter()
+            .filter_map(|r| r.path_cleartext.as_deref())
+            .collect();
+
+        assert!(
+            paths1.contains(auth_rs),
+            "turn 1 file refs should contain auth.rs"
+        );
+        assert!(
+            paths2.contains(auth_test_rs),
+            "turn 2 file refs should contain auth_test.rs"
+        );
+
+        // Union of distinct paths across both turns must be at least 2.
+        let all_paths: std::collections::HashSet<_> = paths1.union(&paths2).collect();
+        assert!(
+            all_paths.len() >= 2,
+            "at least 2 distinct file paths across both turns, got {}",
+            all_paths.len()
+        );
+
+        // Events table: at least 4 rows (one per PostToolUse event).
+        let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(acc.store.pool())
+            .await
+            .expect("count events");
+        assert!(
+            event_count >= 4,
+            "events table should have at least 4 rows (all PostToolUse events), got {event_count}"
+        );
+
+        // Classification assertions: classify both turns and verify non-empty category.
+        //
+        // Classification is normally done by CoreAgent. Here we invoke the
+        // classifier directly and store results so we can assert on them —
+        // matching what the production pipeline does.
+        for turn in &turns {
+            let result = classifier::classify(&turn.tool_stats);
+            acc.store
+                .upsert_classification(
+                    &turn.id,
+                    &result.category,
+                    result.confidence as f64,
+                    &result.method,
+                    result.runner_up_category.as_deref(),
+                    result.runner_up_confidence.map(|c| c as f64),
+                    &[result.evidence.clone()],
+                )
+                .await
+                .expect("upsert classification");
+        }
+
+        for turn in &turns {
+            let classification = acc
+                .store
+                .get_classification_for_turn(&turn.id)
+                .await
+                .expect("get classification")
+                .expect("classification should exist after classify+upsert");
+            assert!(
+                !classification.category_id.is_empty(),
+                "turn {} classification category should not be empty, got '{}'",
+                turn.ordinal,
+                classification.category_id
+            );
+        }
     }
 
     /// PostToolUse events received after a UserPromptSubmit (normal in-session flow)
