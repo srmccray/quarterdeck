@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM file_references WHERE turn_id = ?",
+  "query": "\n            SELECT COUNT(*) FROM turns t\n            JOIN sessions s ON s.id = t.session_id\n            WHERE s.started_at >= ?\n            ",
   "describe": {
     "columns": [
       {
@@ -16,5 +16,5 @@
       false
     ]
   },
-  "hash": "d565975b4f2cb15806b9dbfa7d0e817ec682172852f73a3059376eea2117b681"
+  "hash": "2c5acf8eec1b01d6ef93ce64003702ae8249f51b4975e279f1877a5e5173420a"
 }

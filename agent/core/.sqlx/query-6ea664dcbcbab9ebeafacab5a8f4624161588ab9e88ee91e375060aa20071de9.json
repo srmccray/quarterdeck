@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(SUM(active_seconds), 0) FROM sessions WHERE started_at >= ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "COALESCE(SUM(active_seconds), 0)",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6ea664dcbcbab9ebeafacab5a8f4624161588ab9e88ee91e375060aa20071de9"
+}

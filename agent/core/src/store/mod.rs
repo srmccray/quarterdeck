@@ -23,6 +23,25 @@ pub struct StoreStats {
     pub unclassified_turns: i64,
 }
 
+/// Summary counts returned by [`Store::stats_overview`].
+pub struct StatsOverview {
+    pub period_days: i64,
+    pub session_count: i64,
+    pub turn_count: i64,
+    pub classified_count: i64,
+    pub unclassified_count: i64,
+    pub total_active_seconds: i64,
+    pub unique_file_count: i64,
+}
+
+/// A single category row returned by [`Store::stats_categories`].
+pub struct CategoryStat {
+    pub id: String,
+    pub label: String,
+    pub count: i64,
+    pub pct: f64,
+}
+
 impl Store {
     /// Open (or create) a file-backed SQLite database and run all embedded
     /// migrations.
@@ -477,6 +496,123 @@ impl Store {
         Ok(())
     }
 
+    // ── Turns (extended queries) ──────────────────────────────────────────────
+
+    /// List turns across all sessions, most-recent first.
+    ///
+    /// When `session_id` is provided only turns for that session are returned.
+    /// When `category` is provided only turns whose most-recent heuristic
+    /// classification matches that category slug are returned.
+    pub async fn list_turns(
+        &self,
+        limit: i64,
+        offset: i64,
+        session_id: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Vec<Turn>> {
+        // Build the query dynamically: sqlx compile-time macros cannot handle
+        // optional WHERE clauses, so we use the runtime query builder here.
+        let mut q = String::from(
+            r#"
+            SELECT t.id, t.session_id, t.ordinal, t.started_at, t.ended_at,
+                   t.duration_ms, t.event_count, t.tool_stats, t.intent_label,
+                   t.created_at
+            FROM turns t
+            "#,
+        );
+
+        if category.is_some() {
+            q.push_str(
+                r#"
+                JOIN classifications c
+                  ON c.turn_id = t.id
+                  AND c.method = 'heuristic'
+                "#,
+            );
+        }
+
+        let mut conditions: Vec<String> = Vec::new();
+        if session_id.is_some() {
+            conditions.push("t.session_id = ?".to_string());
+        }
+        if category.is_some() {
+            conditions.push("c.category_id = ?".to_string());
+        }
+
+        if !conditions.is_empty() {
+            q.push_str("WHERE ");
+            q.push_str(&conditions.join(" AND "));
+        }
+
+        q.push_str(" ORDER BY t.started_at DESC LIMIT ? OFFSET ?");
+
+        let mut qb = sqlx::query(&q);
+        if let Some(sid) = session_id {
+            qb = qb.bind(sid);
+        }
+        if let Some(cat) = category {
+            qb = qb.bind(cat);
+        }
+        qb = qb.bind(limit).bind(offset);
+
+        let rows = qb
+            .fetch_all(&self.pool)
+            .await
+            .context("listing turns")?;
+
+        rows.into_iter()
+            .map(|r: sqlx::sqlite::SqliteRow| {
+                use sqlx::Row;
+                build_turn(
+                    r.try_get("id")?,
+                    r.try_get("session_id")?,
+                    r.try_get("ordinal")?,
+                    r.try_get("started_at")?,
+                    r.try_get("ended_at")?,
+                    r.try_get("duration_ms")?,
+                    r.try_get("event_count")?,
+                    r.try_get("tool_stats")?,
+                    r.try_get("intent_label")?,
+                    r.try_get("created_at")?,
+                )
+            })
+            .collect()
+    }
+
+    /// Fetch all file references for a single turn.
+    pub async fn get_file_references_for_turn(
+        &self,
+        turn_id: &str,
+    ) -> Result<Vec<FileReferenceRow>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT turn_id, session_id, event_id, path_hash,
+                   path_cleartext, tool_name, action, lines_changed
+            FROM file_references
+            WHERE turn_id = ?
+            ORDER BY rowid ASC
+            "#,
+            turn_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("fetching file references for turn")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| FileReferenceRow {
+                turn_id: r.turn_id,
+                session_id: r.session_id,
+                event_id: r.event_id,
+                path_hash: r.path_hash,
+                path_cleartext: r.path_cleartext,
+                tool_name: r.tool_name,
+                action: r.action,
+                lines_changed: r.lines_changed.map(|v| v as i32),
+            })
+            .collect())
+    }
+
     // ── Raw prompts ───────────────────────────────────────────────────────────
 
     /// Store a raw prompt associated with a turn.
@@ -538,6 +674,162 @@ impl Store {
         .context("writing agent state")?;
 
         Ok(())
+    }
+
+    // ── Session total count ───────────────────────────────────────────────────
+
+    /// Return the total number of sessions. Used by the paginated list API.
+    pub async fn count_sessions(&self) -> Result<i64> {
+        let count = sqlx::query_scalar!("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&self.pool)
+            .await
+            .context("counting sessions")?;
+        Ok(count)
+    }
+
+    // ── Classification summary for a session ─────────────────────────────────
+
+    /// Return per-category counts for all classified turns in a session.
+    ///
+    /// Only the most-recent classification per (turn_id, method) pair is
+    /// counted — matching the ON CONFLICT behaviour in `upsert_classification`.
+    pub async fn classification_counts_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        // Use the non-macro query API here because COUNT(*) requires a type
+        // annotation that cannot be expressed in the offline sqlx cache format.
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            r#"
+            SELECT c.category_id, COUNT(*) AS count
+            FROM classifications c
+            JOIN turns t ON t.id = c.turn_id
+            WHERE t.session_id = ?
+            GROUP BY c.category_id
+            "#,
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("fetching classification counts for session")?;
+
+        Ok(rows.into_iter().collect())
+    }
+
+    // ── Stats overview ────────────────────────────────────────────────────────
+
+    /// Return aggregate counts and totals used by the `/api/stats/overview`
+    /// endpoint.
+    pub async fn stats_overview(&self, period_days: i64) -> Result<StatsOverview> {
+        let cutoff = Utc::now() - chrono::Duration::days(period_days);
+        let cutoff_str = cutoff.to_rfc3339();
+
+        let session_count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM sessions WHERE started_at >= ?",
+            cutoff_str
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("counting sessions in period")?;
+
+        let turn_count = sqlx::query_scalar!(
+            r#"
+            SELECT COUNT(*) FROM turns t
+            JOIN sessions s ON s.id = t.session_id
+            WHERE s.started_at >= ?
+            "#,
+            cutoff_str
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("counting turns in period")?;
+
+        let classified_count = sqlx::query_scalar!(
+            r#"
+            SELECT COUNT(DISTINCT c.turn_id) FROM classifications c
+            JOIN turns t ON t.id = c.turn_id
+            JOIN sessions s ON s.id = t.session_id
+            WHERE s.started_at >= ? AND c.category_id != 'unclassified'
+            "#,
+            cutoff_str
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("counting classified turns in period")?;
+
+        let total_active_seconds = sqlx::query_scalar!(
+            "SELECT COALESCE(SUM(active_seconds), 0) FROM sessions WHERE started_at >= ?",
+            cutoff_str
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("summing active_seconds in period")?;
+
+        let unique_file_count = sqlx::query_scalar!(
+            r#"
+            SELECT COUNT(DISTINCT fr.path_hash) FROM file_references fr
+            JOIN sessions s ON s.id = fr.session_id
+            WHERE s.started_at >= ?
+            "#,
+            cutoff_str
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("counting unique files in period")?;
+
+        Ok(StatsOverview {
+            period_days,
+            session_count,
+            turn_count,
+            classified_count,
+            unclassified_count: turn_count - classified_count,
+            total_active_seconds,
+            unique_file_count,
+        })
+    }
+
+    /// Return per-category counts used by the `/api/stats/categories` endpoint.
+    pub async fn stats_categories(&self, period_days: i64) -> Result<Vec<CategoryStat>> {
+        let cutoff = Utc::now() - chrono::Duration::days(period_days);
+        let cutoff_str = cutoff.to_rfc3339();
+
+        let rows = sqlx::query!(
+            r#"
+            SELECT c.category_id,
+                   cc.label,
+                   COUNT(*) AS count
+            FROM classifications c
+            JOIN classification_categories cc ON cc.id = c.category_id
+            JOIN turns t ON t.id = c.turn_id
+            JOIN sessions s ON s.id = t.session_id
+            WHERE s.started_at >= ?
+            GROUP BY c.category_id
+            ORDER BY count DESC
+            "#,
+            cutoff_str
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("fetching category stats")?;
+
+        let total: i64 = rows.iter().map(|r| r.count).sum();
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let pct = if total > 0 {
+                    (r.count as f64 / total as f64 * 100.0 * 10.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                CategoryStat {
+                    id: r.category_id,
+                    label: r.label,
+                    count: r.count,
+                    pct,
+                }
+            })
+            .collect())
     }
 
     // ── Stats ─────────────────────────────────────────────────────────────────

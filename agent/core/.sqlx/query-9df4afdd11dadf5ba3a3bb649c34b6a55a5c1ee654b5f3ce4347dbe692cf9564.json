@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT COUNT(DISTINCT c.turn_id) FROM classifications c\n            JOIN turns t ON t.id = c.turn_id\n            JOIN sessions s ON s.id = t.session_id\n            WHERE s.started_at >= ? AND c.category_id != 'unclassified'\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(DISTINCT c.turn_id)",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9df4afdd11dadf5ba3a3bb649c34b6a55a5c1ee654b5f3ce4347dbe692cf9564"
+}

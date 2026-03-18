@@ -1,1 +1,4 @@
-// Claude Code hook adapter — populated in subsequent tasks.
+pub mod hooks;
+pub mod normalizer;
+
+pub use normalizer::{normalize, ClaudeCodeHookInput};

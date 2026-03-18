@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM raw_prompts WHERE turn_id = ?",
+  "query": "SELECT COUNT(*) FROM sessions WHERE started_at >= ?",
   "describe": {
     "columns": [
       {
@@ -16,5 +16,5 @@
       false
     ]
   },
-  "hash": "0f12c60691d8c46242edf046b0d8b143cf42f41edc10cbce899471d0fd1fbf23"
+  "hash": "e02c3a4339fd20b7e22b98021106000411c475c6438681ad19b446f17644c38c"
 }
