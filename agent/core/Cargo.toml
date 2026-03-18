@@ -1,0 +1,17 @@
+[package]
+name = "quarterdeck-core"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+delivery = []  # Phase 2 placeholder: enables outbox and delivery loop
+
+[dependencies]
+sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio", "uuid", "chrono"] }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+anyhow = "1"
+tracing = "0.1"

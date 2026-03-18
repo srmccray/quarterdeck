@@ -1,0 +1,8 @@
+[workspace]
+members = [
+    "agent/core",
+    "agent/adapters/claude-code",
+    "agent/cli",
+    "agent/ui",
+]
+resolver = "2"

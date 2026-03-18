@@ -1,0 +1,10 @@
+[package]
+name = "quarterdeck-ui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+quarterdeck-core = { path = "../core" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt", "macros"] }
+include_dir = "0.7"

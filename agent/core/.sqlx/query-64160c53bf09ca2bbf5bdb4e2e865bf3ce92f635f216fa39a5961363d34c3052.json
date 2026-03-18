@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(DISTINCT turn_id) FROM classifications",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(DISTINCT turn_id)",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "64160c53bf09ca2bbf5bdb4e2e865bf3ce92f635f216fa39a5961363d34c3052"
+}

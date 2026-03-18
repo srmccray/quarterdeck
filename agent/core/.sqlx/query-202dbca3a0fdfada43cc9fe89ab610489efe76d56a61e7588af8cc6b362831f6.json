@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                INSERT OR IGNORE INTO file_references\n                    (id, turn_id, session_id, event_id, path_hash, path_cleartext,\n                     tool_name, action, lines_changed)\n                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "202dbca3a0fdfada43cc9fe89ab610489efe76d56a61e7588af8cc6b362831f6"
+}

@@ -1,0 +1,22 @@
+[package]
+name = "quarterdeck"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "quarterdeck"
+path = "src/main.rs"
+
+[features]
+default = ["ui", "claude-code"]
+ui = ["dep:quarterdeck-ui"]
+claude-code = ["dep:quarterdeck-claude-code"]
+delivery = ["quarterdeck-core/delivery"]  # Phase 2
+
+[dependencies]
+quarterdeck-core = { path = "../core" }
+quarterdeck-ui = { path = "../ui", optional = true }
+quarterdeck-claude-code = { path = "../adapters/claude-code", optional = true }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"

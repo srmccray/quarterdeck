@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO turns\n                (id, session_id, ordinal, started_at, ended_at, duration_ms,\n                 event_count, tool_stats, intent_label)\n            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\n            ON CONFLICT(session_id, ordinal) DO UPDATE SET\n                ended_at     = excluded.ended_at,\n                duration_ms  = excluded.duration_ms,\n                event_count  = excluded.event_count,\n                tool_stats   = excluded.tool_stats,\n                intent_label = excluded.intent_label\n            RETURNING id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "0642c1a068ac30e0703b2b8de97f9207a607fcc3c301c7b34059b3a9da3adeaf"
+}
