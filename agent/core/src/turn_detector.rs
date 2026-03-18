@@ -201,14 +201,14 @@ impl TurnAccumulator {
     }
 
     async fn handle_post_tool_use(&mut self, event: &CoreEvent) -> Result<Option<TurnUpdate>> {
-        // Guard: no session state means this arrived before SessionStart — discard.
-        if !self.sessions.contains_key(&event.session_key) {
-            return Ok(None);
-        }
-
         let CoreEventPayload::PostToolUse(ref payload) = event.payload else {
             return Ok(None);
         };
+
+        // Ensure a session record exists (handles fresh-process invocations where no
+        // SessionStart has been processed yet). Every other handler calls ensure_session;
+        // PostToolUse must do the same so that insert_event is always reached.
+        self.ensure_session(event).await?;
 
         // Insert the raw event first so we have a valid UUID for FK references.
         // This must happen before the `sessions` borrow because both paths need `&mut self`.
@@ -218,9 +218,10 @@ impl TurnAccumulator {
             .await
             .context("inserting PostToolUse event")?;
 
-        let sess = self.sessions.get_mut(&event.session_key).expect("checked above");
+        let sess = self.sessions.get_mut(&event.session_key).expect("just ensured");
 
-        // If no open turn, discard (tool use before first UserPromptSubmit).
+        // If no open turn, the event is stored for auditability but cannot be
+        // accumulated into turn stats (tool use arrived before UserPromptSubmit).
         let Some(open) = sess.open_turn.as_mut() else {
             return Ok(None);
         };
@@ -274,7 +275,10 @@ impl TurnAccumulator {
             });
         }
 
-        // Persist the updated stats.
+        // Persist the updated stats and any new file references immediately so
+        // that cross-process hydration can read them (seen_paths is rebuilt from
+        // file_references on ensure_session, so refs must be in the DB before
+        // the next process invocation starts accumulating).
         let turn_id = open.turn_id.clone();
         let ordinal = open.ordinal;
         let started_at = open.started_at;
@@ -286,6 +290,16 @@ impl TurnAccumulator {
             .upsert_turn(&session_id, ordinal, started_at, None, None, event_count, &stats, None)
             .await
             .context("updating turn stats after PostToolUse")?;
+
+        // Flush file refs for this event immediately.  The file_references table
+        // uses INSERT OR IGNORE so re-inserting on close is harmless.
+        if !open.file_refs.is_empty() {
+            self.store
+                .insert_file_references(&open.file_refs)
+                .await
+                .context("inserting file references on PostToolUse")?;
+            open.file_refs.clear();
+        }
 
         Ok(Some(TurnUpdate::TurnUpdated { turn_id }))
     }
@@ -397,8 +411,13 @@ impl TurnAccumulator {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    /// Create a minimal session record if one doesn't exist in memory.
-    /// This handles events arriving before a SessionStart (e.g., partial capture).
+    /// Create a minimal session record if one doesn't exist in memory, then
+    /// hydrate any in-progress open turn state from the DB.
+    ///
+    /// This is the critical fix for cross-process state continuity: each hook
+    /// invocation spawns a fresh process with an empty `sessions` HashMap.
+    /// Without hydration, `open_turn` is always `None` and PostToolUse events
+    /// after a UserPromptSubmit in a prior process cannot accumulate stats.
     async fn ensure_session(&mut self, event: &CoreEvent) -> Result<()> {
         if self.sessions.contains_key(&event.session_key) {
             return Ok(());
@@ -422,12 +441,50 @@ impl TurnAccumulator {
             .await
             .context("upserting implicit session")?;
 
+        // Hydrate open turn from DB — handles the case where UserPromptSubmit
+        // was processed in a previous process invocation.
+        let open_turn = if let Some(turn) =
+            self.store.get_open_turn(&session_id).await.context("loading open turn from DB")?
+        {
+            let seen_paths = self
+                .store
+                .get_file_paths_for_turn(&turn.id)
+                .await
+                .context("loading seen paths for open turn")?;
+
+            Some(OpenTurn {
+                turn_id: turn.id,
+                ordinal: turn.ordinal,
+                started_at: turn.started_at,
+                stats: turn.tool_stats,
+                file_refs: Vec::new(), // new refs accumulate here; batch-inserted on close
+                seen_paths,
+                event_count: turn.event_count,
+            })
+        } else {
+            None
+        };
+
+        // Set next_ordinal correctly: if a turn exists, next is max(ordinal) + 1.
+        // This handles sessions that already have closed turns from prior processes.
+        let next_ordinal = match &open_turn {
+            Some(ot) => ot.ordinal + 1,
+            None => {
+                let max_ordinal = self
+                    .store
+                    .get_max_turn_ordinal(&session_id)
+                    .await
+                    .context("loading max turn ordinal")?;
+                max_ordinal.map(|m| m + 1).unwrap_or(1)
+            }
+        };
+
         self.sessions.insert(
             event.session_key.clone(),
             SessionState {
                 session_id,
-                open_turn: None,
-                next_ordinal: 1,
+                open_turn,
+                next_ordinal,
                 compact_count: 0,
                 event_count: 0,
                 started_at: Some(event.occurred_at),
@@ -1124,5 +1181,214 @@ mod tests {
         update_tool_stats(&mut stats, &payload);
         assert!(stats.has_test_commands, "has_test_commands should be true");
         assert!(!stats.has_build_commands, "has_build_commands should be false for cargo test");
+    }
+
+    /// Regression test: PostToolUse events must be persisted to the `events` table
+    /// even when no prior in-memory session state exists.
+    ///
+    /// Root cause: each CLI hook invocation is a fresh process with an empty
+    /// `sessions` HashMap. The old guard `if !self.sessions.contains_key(...)` discarded
+    /// PostToolUse events before calling `insert_event`, leaving the table empty.
+    /// The fix calls `ensure_session` before inserting, just like all other handlers.
+    #[tokio::test]
+    async fn test_post_tool_use_persisted_to_events_table_without_prior_session_start() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+
+        // Simulate a fresh process that only receives PostToolUse (no SessionStart in memory).
+        let event = tool_use_event("fresh-session", "Read", 0);
+
+        acc.process_event(&event).await.expect("process PostToolUse event");
+
+        // The event MUST be in the events table regardless of whether a turn was open.
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(acc.store.pool())
+            .await
+            .expect("count events");
+
+        assert_eq!(
+            count, 1,
+            "PostToolUse event should be persisted to events table even without prior in-memory session"
+        );
+    }
+
+    /// Regression test: tool_stats must accumulate across process boundaries.
+    ///
+    /// Simulates:
+    /// 1. Process 1: SessionStart + UserPromptSubmit + PostToolUse(Read)
+    /// 2. Process 2 (fresh accumulator, same store): PostToolUse(Write)
+    /// 3. Process 3 (fresh accumulator, same store): PostToolUse(Bash)
+    ///
+    /// Each fresh accumulator has an empty `sessions` HashMap and must hydrate
+    /// from the DB. The final turn must show total_tool_calls=3 with all three
+    /// tool types reflected.
+    #[tokio::test]
+    async fn test_tool_stats_accumulate_across_fresh_accumulators() {
+        // Use a shared in-memory pool so all accumulators see the same data.
+        // We reconstruct Store from the same pool via new_in_memory, but for
+        // shared state in-memory requires a named connection. Instead we use
+        // three accumulators sharing the same Store instance by exercising the
+        // real file-backed path via the pool directly.
+        //
+        // Simpler: create one store, extract the pool, create additional stores
+        // from that pool by using new_in_memory twice — but each gets its own DB.
+        // To share state, we run all three "processes" through a helper that
+        // creates a TurnAccumulator from the same in-memory pool.
+        //
+        // SQLite in-memory databases are per-connection; SqlitePool with a single
+        // connection in the pool is effectively shared. We use new_in_memory()
+        // which creates a pool and then clone its pool reference.
+
+        let store1 = test_store().await;
+        // We'll hand the pool to subsequent "process" stores by building them
+        // around the same pool reference. Since Store wraps a pool, we expose
+        // the pool and use Store::from_pool if available — but it's not.
+        // Instead we rely on the fact that TurnAccumulator::store() returns &Store
+        // and we can move the store between simulated processes.
+        //
+        // The cleanest approach: run all three phases sequentially through
+        // accumulators that are dropped between phases, each constructed from
+        // the same Store (which wraps the same pool).  We do this by keeping
+        // the pool alive and constructing stores from it.
+
+        // Phase 1: SessionStart + UserPromptSubmit + PostToolUse(Read)
+        let key = "cross-process-session";
+        let events_p1 = [
+            session_start_event(key),
+            user_prompt_event(key, 100),
+            tool_use_event(key, "Read", 200),
+        ];
+
+        let mut acc1 = TurnAccumulator::new(store1);
+        for event in &events_p1 {
+            acc1.process_event(event).await.expect("process event p1");
+        }
+
+        // Verify after phase 1: 1 tool call.
+        {
+            let sessions = acc1.store.list_sessions(10, 0).await.expect("sessions");
+            let session_id = &sessions[0].id;
+            let turns = acc1.store.get_turns_for_session(session_id).await.expect("turns");
+            assert_eq!(turns.len(), 1, "one open turn after phase 1");
+            assert_eq!(
+                turns[0].tool_stats.total_tool_calls, 1,
+                "1 tool call after phase 1"
+            );
+            assert_eq!(turns[0].tool_stats.read_count, 1, "read_count=1 after phase 1");
+            assert!(turns[0].ended_at.is_none(), "turn is still open after phase 1");
+        }
+
+        // Phase 2: fresh accumulator, same DB — PostToolUse(Write)
+        // Extract the store from acc1 so we share the same in-memory pool.
+        let store2 = acc1.store; // move: same pool
+        let mut acc2 = TurnAccumulator::new(store2);
+        let write_event = tool_use_event(key, "Write", 300);
+        acc2.process_event(&write_event).await.expect("process write event p2");
+
+        // Verify after phase 2: 2 tool calls.
+        {
+            let sessions = acc2.store.list_sessions(10, 0).await.expect("sessions");
+            let session_id = &sessions[0].id;
+            let turns = acc2.store.get_turns_for_session(session_id).await.expect("turns");
+            assert_eq!(
+                turns[0].tool_stats.total_tool_calls, 2,
+                "2 total tool calls after phase 2"
+            );
+            assert_eq!(turns[0].tool_stats.read_count, 1, "read_count=1 after phase 2");
+            assert_eq!(turns[0].tool_stats.write_count, 1, "write_count=1 after phase 2");
+        }
+
+        // Phase 3: fresh accumulator, same DB — PostToolUse(Bash)
+        let store3 = acc2.store;
+        let mut acc3 = TurnAccumulator::new(store3);
+        let bash_event_ev = tool_use_event(key, "Bash", 400);
+        acc3.process_event(&bash_event_ev).await.expect("process bash event p3");
+
+        // Final assertions: 3 tool calls with all types reflected.
+        {
+            let sessions = acc3.store.list_sessions(10, 0).await.expect("sessions");
+            let session_id = &sessions[0].id;
+            let turns = acc3.store.get_turns_for_session(session_id).await.expect("turns");
+            assert_eq!(turns.len(), 1, "still one turn after 3 processes");
+            let stats = &turns[0].tool_stats;
+            assert_eq!(
+                stats.total_tool_calls, 3,
+                "total_tool_calls should be 3 across all process invocations"
+            );
+            assert_eq!(stats.read_count, 1, "read_count=1 accumulated across processes");
+            assert_eq!(stats.write_count, 1, "write_count=1 accumulated across processes");
+            assert_eq!(stats.bash_count, 1, "bash_count=1 accumulated across processes");
+        }
+    }
+
+    /// Regression test: file reference deduplication works across process boundaries.
+    ///
+    /// Process 1 records Read of file X. Process 2 records Read of the same file X.
+    /// unique_file_count must be 1, not 2.
+    #[tokio::test]
+    async fn test_unique_file_count_deduplication_across_fresh_accumulators() {
+        let store1 = test_store().await;
+        let key = "dedup-session";
+
+        // Phase 1: SessionStart + UserPromptSubmit + Read(file-x)
+        let events_p1 = [
+            session_start_event(key),
+            user_prompt_event(key, 100),
+            tool_use_with_file(key, "Read", "/project/src/main.rs", FileAction::Read, 200),
+        ];
+        let mut acc1 = TurnAccumulator::new(store1);
+        for event in &events_p1 {
+            acc1.process_event(event).await.expect("p1 event");
+        }
+
+        // Phase 2: fresh accumulator — Read same file again
+        let store2 = acc1.store;
+        let mut acc2 = TurnAccumulator::new(store2);
+        let read_again =
+            tool_use_with_file(key, "Read", "/project/src/main.rs", FileAction::Read, 300);
+        acc2.process_event(&read_again).await.expect("p2 event");
+
+        // unique_file_count must be 1 (deduplicated across process boundary)
+        let sessions = acc2.store.list_sessions(10, 0).await.expect("sessions");
+        let turns =
+            acc2.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+        assert_eq!(
+            turns[0].tool_stats.unique_file_count, 1,
+            "unique_file_count should be 1 even though the file was read in two separate processes"
+        );
+    }
+
+    /// PostToolUse events received after a UserPromptSubmit (normal in-session flow)
+    /// are persisted to the events table and contribute to turn stats.
+    #[tokio::test]
+    async fn test_post_tool_use_after_user_prompt_persisted_and_counted() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "in-session-test";
+
+        let events = [
+            session_start_event(key),
+            user_prompt_event(key, 100),
+            tool_use_event(key, "Read", 200),
+            tool_use_event(key, "Write", 300),
+            session_end_event(key),
+        ];
+
+        for event in &events {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        // Both PostToolUse events must be in the events table.
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(acc.store.pool())
+            .await
+            .expect("count events");
+
+        assert_eq!(count, 2, "both PostToolUse events should be in events table");
+
+        // Turn stats must reflect both tool calls.
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+        assert_eq!(turns[0].tool_stats.total_tool_calls, 2, "turn should count 2 tool calls");
     }
 }

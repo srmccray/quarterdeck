@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT DISTINCT path_cleartext\n            FROM file_references\n            WHERE turn_id = ? AND path_cleartext IS NOT NULL\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "path_cleartext",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "e77437779099828482a9b1c356d8ce432baac5c7a1ec1353e1d5af3038f53b65"
+}

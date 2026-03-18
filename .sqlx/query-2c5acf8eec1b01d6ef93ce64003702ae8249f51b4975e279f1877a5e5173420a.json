@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT COUNT(*) FROM turns t\n            JOIN sessions s ON s.id = t.session_id\n            WHERE s.started_at >= ?\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2c5acf8eec1b01d6ef93ce64003702ae8249f51b4975e279f1877a5e5173420a"
+}

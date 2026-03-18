@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO agent_state (key, value, updated_at) VALUES (?, ?, ?)\n            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "b44a042cda8092a934ebd62147dc1963e45700edb8e93906cfae15fa6cf1aa4a"
+}

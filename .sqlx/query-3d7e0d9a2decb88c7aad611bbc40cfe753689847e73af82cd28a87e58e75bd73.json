@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO raw_prompts (id, turn_id, session_id, prompt_text, captured_at)\n            VALUES (?, ?, ?, ?, ?)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "3d7e0d9a2decb88c7aad611bbc40cfe753689847e73af82cd28a87e58e75bd73"
+}

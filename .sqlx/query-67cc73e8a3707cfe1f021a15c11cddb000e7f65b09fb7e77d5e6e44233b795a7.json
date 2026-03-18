@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT COUNT(DISTINCT fr.path_hash) FROM file_references fr\n            JOIN sessions s ON s.id = fr.session_id\n            WHERE s.started_at >= ?\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(DISTINCT fr.path_hash)",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "67cc73e8a3707cfe1f021a15c11cddb000e7f65b09fb7e77d5e6e44233b795a7"
+}

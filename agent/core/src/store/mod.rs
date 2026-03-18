@@ -832,6 +832,89 @@ impl Store {
             .collect())
     }
 
+    // ── Turn hydration helpers ────────────────────────────────────────────────
+
+    /// Returns the latest open turn (ended_at IS NULL) for the given session UUID,
+    /// or None if no open turn exists.
+    ///
+    /// Used by [`TurnAccumulator::ensure_session`] to hydrate in-memory state on a
+    /// fresh process invocation when a turn is already in progress.
+    pub async fn get_open_turn(&self, session_id: &str) -> Result<Option<Turn>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT id, session_id, ordinal, started_at, ended_at, duration_ms,
+                   event_count, tool_stats, intent_label, created_at
+            FROM turns
+            WHERE session_id = ? AND ended_at IS NULL
+            ORDER BY ordinal DESC
+            LIMIT 1
+            "#,
+            session_id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .context("fetching open turn for session")?;
+
+        row.map(|r| {
+            build_turn(
+                r.id,
+                r.session_id,
+                r.ordinal,
+                r.started_at,
+                r.ended_at,
+                r.duration_ms,
+                r.event_count,
+                r.tool_stats,
+                r.intent_label,
+                r.created_at,
+            )
+        })
+        .transpose()
+    }
+
+    /// Returns the set of file paths already recorded for a turn.
+    ///
+    /// Used to populate [`OpenTurn::seen_paths`] when hydrating across process
+    /// boundaries, so that `unique_file_count` deduplication continues to work.
+    pub async fn get_file_paths_for_turn(
+        &self,
+        turn_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT DISTINCT path_cleartext
+            FROM file_references
+            WHERE turn_id = ? AND path_cleartext IS NOT NULL
+            "#,
+            turn_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("fetching file paths for turn")?;
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.path_cleartext)
+            .collect())
+    }
+
+    /// Returns the maximum ordinal for all turns in the given session, or None
+    /// if no turns exist.
+    ///
+    /// Used by [`TurnAccumulator::ensure_session`] to set `next_ordinal`
+    /// correctly when resuming a session mid-flight.
+    pub async fn get_max_turn_ordinal(&self, session_id: &str) -> Result<Option<i64>> {
+        let row = sqlx::query_scalar!(
+            r#"SELECT MAX(ordinal) AS "max_ordinal: i64" FROM turns WHERE session_id = ?"#,
+            session_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("fetching max turn ordinal")?;
+
+        Ok(row)
+    }
+
     // ── Stats ─────────────────────────────────────────────────────────────────
 
     /// Return aggregate counts used by `quarterdeck status`.

@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT id, session_id, ordinal, started_at, ended_at, duration_ms,\n                   event_count, tool_stats, intent_label, created_at\n            FROM turns\n            WHERE session_id = ?\n            ORDER BY ordinal ASC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "session_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "ordinal",
+        "ordinal": 2,
+        "type_info": "Integer"
+      },
+      {
+        "name": "started_at",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "ended_at",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "duration_ms",
+        "ordinal": 5,
+        "type_info": "Integer"
+      },
+      {
+        "name": "event_count",
+        "ordinal": 6,
+        "type_info": "Integer"
+      },
+      {
+        "name": "tool_stats",
+        "ordinal": 7,
+        "type_info": "Text"
+      },
+      {
+        "name": "intent_label",
+        "ordinal": 8,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at",
+        "ordinal": 9,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "8a3dd5857fb13e3ca3fdcaf5ca4ee9aa652621d39fbe178605bd67b6869d3ea3"
+}
