@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod classifier;
 pub mod privacy;
 pub mod store;

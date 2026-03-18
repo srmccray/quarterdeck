@@ -76,6 +76,11 @@ impl TurnAccumulator {
         Self { store, sessions: HashMap::new() }
     }
 
+    /// Return a reference to the underlying store for direct queries.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     /// Process a single event. Returns a [`TurnUpdate`] when a notable
     /// state transition occurs, or `None` for internal-only updates.
     pub async fn process_event(&mut self, event: &CoreEvent) -> Result<Option<TurnUpdate>> {
