@@ -174,6 +174,7 @@ pub struct TurnResponse {
     pub event_count: i64,
     pub tool_stats: quarterdeck_core::types::ToolStats,
     pub classification: Option<ClassificationResponse>,
+    pub prompt_text: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -329,6 +330,7 @@ pub(crate) mod handlers {
                 event_count: turn.event_count,
                 tool_stats: turn.tool_stats,
                 classification,
+                prompt_text: None,
             });
         }
 
@@ -353,6 +355,13 @@ pub(crate) mod handlers {
             .await?
             .map(classification_to_response);
 
+        let prompt_text = state
+            .store
+            .get_raw_prompt_for_turn(&turn.id)
+            .await
+            .ok()
+            .flatten();
+
         let response = TurnResponse {
             id: turn.id,
             session_id: turn.session_id,
@@ -363,6 +372,7 @@ pub(crate) mod handlers {
             event_count: turn.event_count,
             tool_stats: turn.tool_stats,
             classification,
+            prompt_text,
         };
 
         Ok(axum::Json(serde_json::json!({ "turn": response })).into_response())

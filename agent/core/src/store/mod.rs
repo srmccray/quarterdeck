@@ -644,6 +644,19 @@ impl Store {
         Ok(())
     }
 
+    /// Returns the raw prompt text for a turn, or None if not recorded.
+    pub async fn get_raw_prompt_for_turn(&self, turn_id: &str) -> Result<Option<String>> {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT prompt_text FROM raw_prompts WHERE turn_id = ? LIMIT 1",
+        )
+        .bind(turn_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("fetching raw prompt for turn")?;
+
+        Ok(row)
+    }
+
     // ── Agent state ───────────────────────────────────────────────────────────
 
     /// Read a value from the agent_state key-value table.
