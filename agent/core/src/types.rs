@@ -143,6 +143,7 @@ pub struct PreCompactPayload {
 
 /// Aggregated statistics computed from PostToolUse events within a turn.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ToolStats {
     /// Total tool invocations in this turn.
     pub total_tool_calls: u32,
@@ -288,4 +289,41 @@ pub struct FileReferenceRow {
     pub tool_name: String,
     pub action: String,
     pub lines_changed: Option<i32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test: ToolStats deserialized from JSON that pre-dates the
+    /// `has_task_management_commands`, `doc_write_ratio`, and `doc_write_count`
+    /// fields must succeed and default missing fields to their zero values.
+    #[test]
+    fn tool_stats_deserialize_legacy_json_missing_new_fields() {
+        let legacy_json = r#"{
+            "total_tool_calls": 0,
+            "write_count": 0,
+            "read_count": 0,
+            "bash_count": 0,
+            "tool_counts": {},
+            "write_ratio": 0.0,
+            "read_ratio": 0.0,
+            "bash_ratio": 0.0,
+            "has_test_commands": false,
+            "has_build_commands": false,
+            "has_doc_reads": false,
+            "has_doc_writes": false,
+            "has_test_file_refs": false,
+            "has_errors": false,
+            "unique_file_count": 0,
+            "total_lines_changed": 0
+        }"#;
+
+        let stats: ToolStats =
+            serde_json::from_str(legacy_json).expect("parsing tool_stats JSON");
+
+        assert!(!stats.has_task_management_commands);
+        assert_eq!(stats.doc_write_ratio, 0.0);
+        assert_eq!(stats.doc_write_count, 0);
+    }
 }
