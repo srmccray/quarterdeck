@@ -313,6 +313,9 @@ impl Store {
     // ── Turns ─────────────────────────────────────────────────────────────────
 
     /// Upsert a turn. Returns the UUID of the canonical row.
+    ///
+    /// `status` defaults to `"active"` when `None`. Pass `Some("completed")` or
+    /// `Some("interrupted")` when closing a turn.
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_turn(
         &self,
@@ -324,25 +327,28 @@ impl Store {
         event_count: i64,
         tool_stats: &ToolStats,
         intent_label: Option<&str>,
+        status: Option<&str>,
     ) -> Result<String> {
         let new_id = Uuid::now_v7().to_string();
         let started_at_str = started_at.to_rfc3339();
         let ended_at_str = ended_at.map(|t| t.to_rfc3339());
         let tool_stats_json =
             serde_json::to_string(tool_stats).context("serializing turn tool_stats")?;
+        let status_val = status.unwrap_or("active");
 
         let row = sqlx::query!(
             r#"
             INSERT INTO turns
                 (id, session_id, ordinal, started_at, ended_at, duration_ms,
-                 event_count, tool_stats, intent_label)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 event_count, tool_stats, intent_label, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id, ordinal) DO UPDATE SET
                 ended_at     = excluded.ended_at,
                 duration_ms  = excluded.duration_ms,
                 event_count  = excluded.event_count,
                 tool_stats   = excluded.tool_stats,
-                intent_label = excluded.intent_label
+                intent_label = excluded.intent_label,
+                status       = excluded.status
             RETURNING id
             "#,
             new_id,
@@ -354,6 +360,7 @@ impl Store {
             event_count,
             tool_stats_json,
             intent_label,
+            status_val,
         )
         .fetch_one(&self.pool)
         .await
@@ -367,7 +374,7 @@ impl Store {
         let row = sqlx::query!(
             r#"
             SELECT id, session_id, ordinal, started_at, ended_at, duration_ms,
-                   event_count, tool_stats, intent_label, created_at
+                   event_count, tool_stats, intent_label, status, created_at
             FROM turns
             WHERE id = ?
             "#,
@@ -388,6 +395,7 @@ impl Store {
                 r.event_count,
                 r.tool_stats,
                 r.intent_label,
+                r.status,
                 r.created_at,
             )
         })
@@ -399,7 +407,7 @@ impl Store {
         let rows = sqlx::query!(
             r#"
             SELECT id, session_id, ordinal, started_at, ended_at, duration_ms,
-                   event_count, tool_stats, intent_label, created_at
+                   event_count, tool_stats, intent_label, status, created_at
             FROM turns
             WHERE session_id = ?
             ORDER BY ordinal ASC
@@ -422,6 +430,7 @@ impl Store {
                     r.event_count,
                     r.tool_stats,
                     r.intent_label,
+                    r.status,
                     r.created_at,
                 )
             })
@@ -562,7 +571,7 @@ impl Store {
             r#"
             SELECT t.id, t.session_id, t.ordinal, t.started_at, t.ended_at,
                    t.duration_ms, t.event_count, t.tool_stats, t.intent_label,
-                   t.created_at
+                   t.status, t.created_at
             FROM turns t
             "#,
         );
@@ -619,6 +628,7 @@ impl Store {
                     r.try_get("event_count")?,
                     r.try_get("tool_stats")?,
                     r.try_get("intent_label")?,
+                    r.try_get("status")?,
                     r.try_get("created_at")?,
                 )
             })
@@ -902,7 +912,7 @@ impl Store {
         let row = sqlx::query!(
             r#"
             SELECT id, session_id, ordinal, started_at, ended_at, duration_ms,
-                   event_count, tool_stats, intent_label, created_at
+                   event_count, tool_stats, intent_label, status, created_at
             FROM turns
             WHERE session_id = ? AND ended_at IS NULL
             ORDER BY ordinal DESC
@@ -925,6 +935,7 @@ impl Store {
                 r.event_count,
                 r.tool_stats,
                 r.intent_label,
+                r.status,
                 r.created_at,
             )
         })
@@ -1070,6 +1081,7 @@ fn build_turn(
     event_count: i64,
     tool_stats: String,
     intent_label: Option<String>,
+    status: String,
     created_at: String,
 ) -> Result<Turn> {
     Ok(Turn {
@@ -1082,6 +1094,7 @@ fn build_turn(
         event_count,
         tool_stats: parse_tool_stats(&tool_stats)?,
         intent_label,
+        status,
         created_at: parse_dt(&created_at)?,
     })
 }
@@ -1295,6 +1308,7 @@ mod tests {
                 3,
                 &ToolStats::default(),
                 None,
+                None,
             )
             .await
             .expect("upsert turn");
@@ -1327,11 +1341,11 @@ mod tests {
             .expect("upsert session");
 
         store
-            .upsert_turn(&session_id, 1, Utc::now(), None, None, 2, &ToolStats::default(), None)
+            .upsert_turn(&session_id, 1, Utc::now(), None, None, 2, &ToolStats::default(), None, None)
             .await
             .expect("turn 1");
         store
-            .upsert_turn(&session_id, 2, Utc::now(), None, None, 5, &ToolStats::default(), None)
+            .upsert_turn(&session_id, 2, Utc::now(), None, None, 5, &ToolStats::default(), None, None)
             .await
             .expect("turn 2");
 
@@ -1363,7 +1377,7 @@ mod tests {
             .expect("session");
 
         let turn_id = store
-            .upsert_turn(&session_id, 1, Utc::now(), None, None, 4, &ToolStats::default(), None)
+            .upsert_turn(&session_id, 1, Utc::now(), None, None, 4, &ToolStats::default(), None, None)
             .await
             .expect("turn");
 
@@ -1417,7 +1431,7 @@ mod tests {
             .expect("session");
 
         let turn_id = store
-            .upsert_turn(&session_id, 1, Utc::now(), None, None, 1, &ToolStats::default(), None)
+            .upsert_turn(&session_id, 1, Utc::now(), None, None, 1, &ToolStats::default(), None, None)
             .await
             .expect("turn");
 
@@ -1466,7 +1480,7 @@ mod tests {
             .expect("session");
 
         let turn_id = store
-            .upsert_turn(&session_id, 1, Utc::now(), None, None, 1, &ToolStats::default(), None)
+            .upsert_turn(&session_id, 1, Utc::now(), None, None, 1, &ToolStats::default(), None, None)
             .await
             .expect("turn");
 
@@ -1543,7 +1557,7 @@ mod tests {
             .expect("session");
 
         let turn_id = store
-            .upsert_turn(&session_id, 1, Utc::now(), None, None, 1, &ToolStats::default(), None)
+            .upsert_turn(&session_id, 1, Utc::now(), None, None, 1, &ToolStats::default(), None, None)
             .await
             .expect("turn");
 
@@ -1626,7 +1640,7 @@ mod tests {
             .expect("session");
 
         let turn_id = store
-            .upsert_turn(&session_id, 1, Utc::now(), None, None, 0, &ToolStats::default(), None)
+            .upsert_turn(&session_id, 1, Utc::now(), None, None, 0, &ToolStats::default(), None, None)
             .await
             .expect("turn");
 
@@ -1671,7 +1685,7 @@ mod tests {
             .expect("session");
 
         let turn_id = store
-            .upsert_turn(&session_id, 1, Utc::now(), None, None, 1, &ToolStats::default(), None)
+            .upsert_turn(&session_id, 1, Utc::now(), None, None, 1, &ToolStats::default(), None, None)
             .await
             .expect("turn");
 

@@ -174,6 +174,7 @@ pub struct TurnResponse {
     pub duration_ms: Option<i64>,
     pub event_count: i64,
     pub tool_stats: quarterdeck_core::types::ToolStats,
+    pub status: String,
     pub classification: Option<ClassificationResponse>,
     pub prompt_text: Option<String>,
 }
@@ -332,6 +333,7 @@ pub(crate) mod handlers {
                 duration_ms: turn.duration_ms,
                 event_count: turn.event_count,
                 tool_stats: turn.tool_stats,
+                status: turn.status,
                 classification,
                 prompt_text: None,
             });
@@ -374,6 +376,7 @@ pub(crate) mod handlers {
             duration_ms: turn.duration_ms,
             event_count: turn.event_count,
             tool_stats: turn.tool_stats,
+            status: turn.status,
             classification,
             prompt_text,
         };
@@ -629,6 +632,7 @@ mod tests {
                 3,
                 &ToolStats::default(),
                 None,
+                None,
             )
             .await
             .expect("turn 1");
@@ -641,6 +645,7 @@ mod tests {
                 None,
                 5,
                 &ToolStats::default(),
+                None,
                 None,
             )
             .await
@@ -691,6 +696,7 @@ mod tests {
                 None,
                 2,
                 &ToolStats::default(),
+                None,
                 None,
             )
             .await

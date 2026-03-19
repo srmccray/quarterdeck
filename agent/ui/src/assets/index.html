@@ -395,6 +395,7 @@ function renderTurns(app) {
     const writes = t.tool_stats?.write_ratio != null ? `${(t.tool_stats.write_ratio * 100).toFixed(0)}%w` : '';
     const files = t.tool_stats?.unique_file_count ?? 0;
     const dur = t.duration_ms != null ? `${(t.duration_ms / 1000).toFixed(1)}s` : '—';
+    const statusBadge = turnStatusBadge(t.status || 'active');
     return `<tr class="clickable" data-turn-id="${escHtml(t.id)}">
       <td>${t.ordinal}</td>
       <td>${badge}</td>
@@ -402,6 +403,7 @@ function renderTurns(app) {
       <td>${tools} calls${writes ? ' · ' + escHtml(writes) : ''}</td>
       <td>${files} files</td>
       <td>${escHtml(dur)}</td>
+      <td>${statusBadge}</td>
     </tr>`;
   }).join('');
 
@@ -421,9 +423,9 @@ function renderTurns(app) {
       <h2>Turns (${turns.length})</h2>
       <table>
         <thead><tr>
-          <th>#</th><th>Classification</th><th>Confidence</th><th>Tools</th><th>Files</th><th>Duration</th>
+          <th>#</th><th>Classification</th><th>Confidence</th><th>Tools</th><th>Files</th><th>Duration</th><th>Status</th>
         </tr></thead>
-        <tbody>${rows || '<tr><td colspan="6" style="text-align:center;color:#888;padding:24px">No turns</td></tr>'}</tbody>
+        <tbody>${rows || '<tr><td colspan="7" style="text-align:center;color:#888;padding:24px">No turns</td></tr>'}</tbody>
       </table>
     </div>`;
 
@@ -523,6 +525,7 @@ function renderTurnDetail(app) {
         <div><span style="color:#555">Started:</span> ${escHtml(started)}</div>
         <div><span style="color:#555">Duration:</span> ${escHtml(dur)}</div>
         <div><span style="color:#555">Events:</span> ${turn.event_count}</div>
+        <div><span style="color:#555">Status:</span> ${turnStatusBadge(turn.status || 'active')}</div>
       </div>
 
       ${turn.prompt_text ? `
@@ -623,12 +626,18 @@ function categoryBadge(categoryId) {
 }
 
 const SESSION_STATUS_STYLES = {
-  active:    { bg: '#dbeafe', fg: '#1e40af' },
-  completed: { bg: '#dcfce7', fg: '#166534' },
-  abandoned: { bg: '#ffedd5', fg: '#9a3412' },
+  active:      { bg: '#dbeafe', fg: '#1e40af' },
+  completed:   { bg: '#dcfce7', fg: '#166534' },
+  abandoned:   { bg: '#ffedd5', fg: '#9a3412' },
+  interrupted: { bg: '#ffedd5', fg: '#9a3412' },
 };
 
 function sessionStatusBadge(status) {
+  const style = SESSION_STATUS_STYLES[status] || { bg: '#f3f4f6', fg: '#374151' };
+  return `<span class="badge" style="background:${style.bg};color:${style.fg}">${escHtml(status)}</span>`;
+}
+
+function turnStatusBadge(status) {
   const style = SESSION_STATUS_STYLES[status] || { bg: '#f3f4f6', fg: '#374151' };
   return `<span class="badge" style="background:${style.bg};color:${style.fg}">${escHtml(status)}</span>`;
 }

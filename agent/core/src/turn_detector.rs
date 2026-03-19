@@ -185,6 +185,7 @@ impl TurnAccumulator {
                 0,
                 &ToolStats::default(),
                 None,
+                Some("active"),
             )
             .await
             .context("upserting new turn")?;
@@ -302,7 +303,7 @@ impl TurnAccumulator {
         let session_id = sess.session_id.clone();
 
         self.store
-            .upsert_turn(&session_id, ordinal, started_at, None, None, event_count, &stats, None)
+            .upsert_turn(&session_id, ordinal, started_at, None, None, event_count, &stats, None, None)
             .await
             .context("updating turn stats after PostToolUse")?;
 
@@ -536,7 +537,11 @@ async fn close_turn(
     _session_event_count: &mut i64,
     _ordinal: i64,
 ) -> Result<()> {
-    let duration_ms = (ended_at - open.started_at).num_milliseconds();
+    let (status, duration_ms) = if open.event_count == 0 {
+        ("interrupted", 0_i64)
+    } else {
+        ("completed", (ended_at - open.started_at).num_milliseconds())
+    };
 
     store
         .upsert_turn(
@@ -548,6 +553,7 @@ async fn close_turn(
             open.event_count,
             &open.stats,
             None,
+            Some(status),
         )
         .await
         .context("persisting closed turn")?;

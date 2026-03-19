@@ -234,6 +234,7 @@ pub struct Turn {
     pub event_count: i64,
     pub tool_stats: ToolStats,
     pub intent_label: Option<String>,
+    pub status: String,
     pub created_at: DateTime<Utc>,
 }
 
