@@ -780,6 +780,39 @@ impl Store {
             .collect()
     }
 
+    // ── Skill invocations ─────────────────────────────────────────────────────
+
+    /// Store a skill/slash command invocation captured from a UserPromptSubmit event.
+    pub async fn insert_skill_invocation(
+        &self,
+        turn_id: &str,
+        session_id: &str,
+        skill_name: &str,
+        skill_args: Option<&str>,
+        captured_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let id = Uuid::now_v7().to_string();
+        let captured_at_str = captured_at.to_rfc3339();
+
+        sqlx::query!(
+            r#"
+            INSERT INTO skill_invocations (id, turn_id, session_id, skill_name, skill_args, captured_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            "#,
+            id,
+            turn_id,
+            session_id,
+            skill_name,
+            skill_args,
+            captured_at_str,
+        )
+        .execute(&self.pool)
+        .await
+        .context("inserting skill invocation")?;
+
+        Ok(())
+    }
+
     // ── Agent state ───────────────────────────────────────────────────────────
 
     /// Read a value from the agent_state key-value table.

@@ -2451,7 +2451,7 @@ mod tests {
                     &result.method,
                     result.runner_up_category.as_deref(),
                     result.runner_up_confidence.map(|c| c as f64),
-                    &[result.evidence.clone()],
+                    std::slice::from_ref(&result.evidence),
                 )
                 .await
                 .expect("upsert classification");
@@ -2986,7 +2986,7 @@ mod tests {
         // Duration must be ~5000 ms (last PostToolUse), not ~60000 ms (next UserPromptSubmit).
         // Use a generous tolerance (±2000 ms) to absorb CI timing noise.
         assert!(
-            duration >= 3_000 && duration <= 7_000,
+            (3_000..=7_000).contains(&duration),
             "turn 1 duration should be ~5000 ms (last PostToolUse), not 60000 ms (next prompt); got {duration} ms"
         );
     }
@@ -3063,7 +3063,7 @@ mod tests {
         let duration = turn1.duration_ms.expect("discussion turn should have a duration");
         // Duration should be ~30000 ms (next prompt timestamp), with generous tolerance.
         assert!(
-            duration >= 25_000 && duration <= 35_000,
+            (25_000..=35_000).contains(&duration),
             "discussion turn duration should be ~30000 ms (next prompt timestamp); got {duration} ms"
         );
     }
