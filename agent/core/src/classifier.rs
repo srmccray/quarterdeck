@@ -407,6 +407,23 @@ fn generate_evidence(stats: &ToolStats, winning_category: &str, confidence: f32)
 /// category; the actual winner is preserved as the runner-up so the signal is
 /// not lost.
 pub fn classify(stats: &ToolStats) -> ClassificationResult {
+    // Special case: zero tool calls means no tools were invoked at all.
+    // This is a conversational/feedback turn — the engineer gave text input and
+    // Claude responded with text only.  The normal scoring path would produce
+    // confidence = 0.0 (because scale_factor(0) == 0.0), always falling below the
+    // 0.6 threshold and yielding "unclassified".  We short-circuit here with a
+    // direct "discussion" classification instead.
+    if stats.total_tool_calls == 0 {
+        return ClassificationResult {
+            category: "discussion".to_string(),
+            confidence: 0.7,
+            method: "heuristic".to_string(),
+            evidence: "Zero tool calls — conversational/feedback turn".to_string(),
+            runner_up_category: None,
+            runner_up_confidence: None,
+        };
+    }
+
     // Collect (category_name, raw_score) pairs
     let mut scores: Vec<(&str, f32)> = vec![
         ("context_loading", score_context_loading(stats)),
@@ -886,5 +903,41 @@ mod tests {
     fn test_method_is_always_heuristic() {
         let result = classify(&base_stats());
         assert_eq!(result.method, "heuristic");
+    }
+
+    // 14. Zero tool calls → "discussion" with confidence 0.7
+    #[test]
+    fn test_zero_tool_calls_classifies_as_discussion() {
+        let stats = ToolStats {
+            total_tool_calls: 0,
+            ..base_stats()
+        };
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "discussion",
+            "total_tool_calls=0 should classify as 'discussion', got: {}",
+            result.category
+        );
+        assert!(
+            (result.confidence - 0.7).abs() < f32::EPSILON,
+            "discussion confidence should be exactly 0.7, got {:.4}",
+            result.confidence
+        );
+        assert_eq!(
+            result.method, "heuristic",
+            "method should still be 'heuristic' for discussion turns"
+        );
+        assert!(
+            !result.evidence.is_empty(),
+            "evidence must not be empty for discussion classification"
+        );
+        assert!(
+            result.runner_up_category.is_none(),
+            "runner_up_category should be None for discussion turns"
+        );
+        assert!(
+            result.runner_up_confidence.is_none(),
+            "runner_up_confidence should be None for discussion turns"
+        );
     }
 }

@@ -537,10 +537,18 @@ async fn close_turn(
     _session_event_count: &mut i64,
     _ordinal: i64,
 ) -> Result<()> {
-    let (status, duration_ms) = if open.event_count == 0 {
+    let real_duration_ms = (ended_at - open.started_at).num_milliseconds();
+    let (status, duration_ms) = if open.event_count == 0 && real_duration_ms <= 10_000 {
+        // Short turn with no events = likely interrupted (login failure, network error,
+        // or the session boundary fired before any tool use was captured).  The 10-second
+        // threshold is a heuristic: legitimate conversational exchanges (user gives text
+        // feedback, Claude replies with prose only) typically last 30-60 s or more.
         ("interrupted", 0_i64)
     } else {
-        ("completed", (ended_at - open.started_at).num_milliseconds())
+        // Either the turn has tool-use events (normal turn), or it is a zero-tool-call
+        // conversational exchange that lasted long enough to be real.  In both cases the
+        // turn completed normally.
+        ("completed", real_duration_ms)
     };
 
     store
@@ -1783,5 +1791,124 @@ mod tests {
         let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
         let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
         assert_eq!(turns[0].tool_stats.total_tool_calls, 2, "turn should count 2 tool calls");
+    }
+
+    /// A turn with zero tool-use events but a real duration (> 10 s) should be
+    /// marked "completed", not "interrupted".  This models a conversational
+    /// exchange where the engineer gives text feedback and Claude replies with
+    /// prose — no tools are invoked, but the exchange is real and lasting.
+    #[tokio::test]
+    async fn test_zero_event_turn_with_long_duration_is_completed() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "conversational-turn";
+
+        // SessionStart at t=0, UserPromptSubmit at t=1000ms, SessionEnd at t=30000ms.
+        // No PostToolUse events — purely conversational.
+        let start = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionStart-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionStart,
+            occurred_at: Utc::now(),
+            payload: CoreEventPayload::SessionStart(SessionStartPayload { model: None }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        let prompt = user_prompt_event(key, 1_000);
+        // Session ends 30 seconds after the session start (well above the 10 s threshold).
+        let end = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionEnd-30000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: start.occurred_at + chrono::Duration::milliseconds(30_000),
+            payload: CoreEventPayload::SessionEnd(SessionEndPayload { total_turns: Some(1) }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        for event in &[start, prompt, end] {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc
+            .store
+            .get_turns_for_session(&sessions[0].id)
+            .await
+            .expect("turns");
+
+        assert_eq!(turns.len(), 1, "should have exactly one turn");
+        let turn = &turns[0];
+        assert_eq!(
+            turn.status, "completed",
+            "zero-event turn with 30 s duration should be 'completed', got '{}'",
+            turn.status
+        );
+        assert!(
+            turn.duration_ms.unwrap_or(0) > 0,
+            "completed conversational turn must have duration_ms > 0, got {:?}",
+            turn.duration_ms
+        );
+        assert_eq!(
+            turn.event_count, 0,
+            "conversational turn should have event_count=0"
+        );
+    }
+
+    /// A turn with zero tool-use events AND a very short duration (≤ 10 s) should
+    /// remain "interrupted" — this models aborted sessions (login failure, network
+    /// error, etc.) that should not be counted as real work.
+    #[tokio::test]
+    async fn test_zero_event_turn_with_short_duration_is_interrupted() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "aborted-turn";
+
+        let start = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionStart-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionStart,
+            occurred_at: Utc::now(),
+            payload: CoreEventPayload::SessionStart(SessionStartPayload { model: None }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        // Session ends only 3 seconds later — no prompt, no tools.
+        let end = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionEnd-3000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: start.occurred_at + chrono::Duration::milliseconds(3_000),
+            payload: CoreEventPayload::SessionEnd(SessionEndPayload { total_turns: Some(0) }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        for event in &[start, end] {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        // There may be no sessions if the short aborted start was not recorded, or one
+        // session with an interrupted open turn.  Either is acceptable; when a turn
+        // exists it must be "interrupted".
+        if let Some(session) = sessions.first() {
+            let turns = acc
+                .store
+                .get_turns_for_session(&session.id)
+                .await
+                .expect("turns");
+            if let Some(turn) = turns.first() {
+                assert_eq!(
+                    turn.status, "interrupted",
+                    "zero-event turn with 3 s duration should be 'interrupted', got '{}'",
+                    turn.status
+                );
+            }
+        }
     }
 }
