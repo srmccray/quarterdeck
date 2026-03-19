@@ -1891,7 +1891,7 @@ mod tests {
     async fn test_classification_categories_seeded_correctly() {
         let store = make_store().await;
 
-        let count = sqlx::query_scalar!("SELECT COUNT(*) FROM classification_categories")
+        let count: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM classification_categories")
             .fetch_one(store.pool())
             .await
             .expect("count");

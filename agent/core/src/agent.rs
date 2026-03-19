@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(classification.method, "heuristic");
 
         // Verify raw prompt stored.
-        let prompt_count = sqlx::query_scalar!(
+        let prompt_count: i64 = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM raw_prompts WHERE turn_id = ?",
             turn_id
         )
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(prompt_count, 1, "raw prompt should be stored");
 
         // Verify file references exist.
-        let ref_count = sqlx::query_scalar!(
+        let ref_count: i64 = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM file_references WHERE turn_id = ?",
             turn_id
         )
@@ -609,7 +609,7 @@ mod tests {
             acc.store().get_turns_for_session(&sessions[0].id).await.expect("turns");
 
         let turn_id = &turns[0].id;
-        let ref_count = sqlx::query_scalar!(
+        let ref_count: i64 = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM file_references WHERE turn_id = ?",
             turn_id
         )
