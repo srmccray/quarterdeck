@@ -180,6 +180,10 @@ fn score_debugging(stats: &ToolStats) -> f32 {
     if stats.write_ratio > 0.6 {
         score -= 0.30;
     }
+    // Pure bash with no test commands and no errors = exploration, not debugging
+    if stats.bash_ratio > 0.4 && !stats.has_test_commands && !stats.has_errors {
+        score -= 0.15;
+    }
 
     score.clamp(0.0, 1.0)
 }
@@ -212,6 +216,10 @@ fn score_exploration(stats: &ToolStats) -> f32 {
 
     if stats.bash_ratio > 0.2 {
         score += 0.25;
+    }
+    // Extra bonus for very high bash with no debugging indicators = curiosity-driven
+    if stats.bash_ratio > 0.4 && !stats.has_test_commands && !stats.has_errors {
+        score += 0.15;
     }
     if stats.read_ratio > 0.4 {
         score += 0.20;
@@ -334,6 +342,9 @@ fn score_code_review(stats: &ToolStats) -> f32 {
     // High bash = running commands, not reviewing code
     if stats.bash_ratio > 0.3 {
         score -= 0.25;
+    }
+    if stats.bash_ratio >= 0.5 {
+        score -= 0.20;
     }
     // Doc reads = context_loading signal, not code review
     if stats.has_doc_reads {
