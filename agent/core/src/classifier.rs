@@ -344,7 +344,7 @@ fn score_code_review(stats: &ToolStats) -> f32 {
         score -= 0.25;
     }
     if stats.bash_ratio >= 0.5 {
-        score -= 0.20;
+        score -= 0.30;
     }
     // Doc reads = context_loading signal, not code review
     if stats.has_doc_reads {
