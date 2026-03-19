@@ -217,6 +217,7 @@ pub struct Session {
     pub active_seconds: i64,
     pub compact_count: i64,
     pub tool_stats: ToolStats,
+    pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

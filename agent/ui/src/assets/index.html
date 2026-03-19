@@ -312,14 +312,14 @@ function buildSessionsHTML(data) {
     const turns = s.turn_count ?? 0;
     const dom = s.classification_summary?.dominant_category || 'unclassified';
     const badge = categoryBadge(dom);
-    const status = s.ended_at ? 'ended' : 'active';
+    const statusBadge = sessionStatusBadge(s.status || 'active');
     return `<tr class="clickable" data-session-id="${escHtml(s.id)}">
       <td><code title="${escHtml(s.id)}">${sid}</code></td>
       <td>${escHtml(src)}</td>
       <td>${escHtml(started)}</td>
       <td>${turns}</td>
       <td>${badge}</td>
-      <td>${escHtml(status)}</td>
+      <td>${statusBadge}</td>
     </tr>`;
   }).join('');
 
@@ -620,6 +620,17 @@ function categoryBadge(categoryId) {
   const label = categoryLabel(categoryId);
   // Fall back to badge-default class via CSS if specific class not found
   return `<span class="${cls}" style="background:${categoryColor(categoryId)};color:${categoryTextColor(categoryId)}">${escHtml(label)}</span>`;
+}
+
+const SESSION_STATUS_STYLES = {
+  active:    { bg: '#dbeafe', fg: '#1e40af' },
+  completed: { bg: '#dcfce7', fg: '#166534' },
+  abandoned: { bg: '#ffedd5', fg: '#9a3412' },
+};
+
+function sessionStatusBadge(status) {
+  const style = SESSION_STATUS_STYLES[status] || { bg: '#f3f4f6', fg: '#374151' };
+  return `<span class="badge" style="background:${style.bg};color:${style.fg}">${escHtml(status)}</span>`;
 }
 
 const CATEGORY_COLORS = {

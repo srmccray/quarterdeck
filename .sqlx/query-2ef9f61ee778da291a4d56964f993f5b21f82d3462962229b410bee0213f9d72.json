@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO sessions\n                (id, source, session_key, started_at, ended_at, branch, cwd,\n                 event_count, turn_count, active_seconds, compact_count, tool_stats, status, updated_at)\n            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n            ON CONFLICT(session_key) DO UPDATE SET\n                ended_at       = excluded.ended_at,\n                branch         = excluded.branch,\n                cwd            = excluded.cwd,\n                event_count    = excluded.event_count,\n                turn_count     = excluded.turn_count,\n                active_seconds = excluded.active_seconds,\n                compact_count  = excluded.compact_count,\n                tool_stats     = excluded.tool_stats,\n                status         = excluded.status,\n                updated_at     = excluded.updated_at\n            RETURNING id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 14
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "2ef9f61ee778da291a4d56964f993f5b21f82d3462962229b410bee0213f9d72"
+}

@@ -114,6 +114,21 @@ impl TurnAccumulator {
             .await
             .context("upserting session on SessionStart")?;
 
+        // Close any zero-turn sessions in the same cwd that were left open by a
+        // prior Claude Code invocation that was resumed rather than ended cleanly.
+        let abandoned = self
+            .store
+            .close_stale_sessions(&event.cwd, &session_id)
+            .await
+            .context("closing stale sessions on SessionStart")?;
+        if abandoned > 0 {
+            tracing::info!(
+                count = abandoned,
+                cwd = %event.cwd,
+                "abandoned stale empty sessions"
+            );
+        }
+
         self.sessions.insert(
             event.session_key.clone(),
             SessionState {

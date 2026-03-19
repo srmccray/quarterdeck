@@ -160,6 +160,7 @@ pub struct SessionResponse {
     pub event_count: i64,
     pub turn_count: i64,
     pub active_seconds: i64,
+    pub status: String,
     pub classification_summary: ClassificationSummary,
 }
 
@@ -243,6 +244,7 @@ pub(crate) mod handlers {
                 event_count: session.event_count,
                 turn_count: session.turn_count,
                 active_seconds: session.active_seconds,
+                status: session.status,
                 classification_summary: ClassificationSummary {
                     dominant_category,
                     categories: counts,
@@ -288,6 +290,7 @@ pub(crate) mod handlers {
             event_count: session.event_count,
             turn_count: session.turn_count,
             active_seconds: session.active_seconds,
+            status: session.status,
             classification_summary: ClassificationSummary {
                 dominant_category,
                 categories: counts,

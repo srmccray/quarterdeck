@@ -143,14 +143,18 @@ impl Store {
             serde_json::to_string(tool_stats).context("serializing tool_stats")?;
         let now = Utc::now().to_rfc3339();
 
+        // Derive status from ended_at: if we're closing the session, mark it
+        // completed; otherwise use the DEFAULT 'active' for new rows.
+        let status = if ended_at.is_some() { "completed" } else { "active" };
+
         // RETURNING gives back the canonical row id regardless of INSERT/UPDATE branch.
         // sqlx infers the RETURNING id as Option<String>; we unwrap since id is NOT NULL.
         let row = sqlx::query!(
             r#"
             INSERT INTO sessions
                 (id, source, session_key, started_at, ended_at, branch, cwd,
-                 event_count, turn_count, active_seconds, compact_count, tool_stats, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 event_count, turn_count, active_seconds, compact_count, tool_stats, status, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_key) DO UPDATE SET
                 ended_at       = excluded.ended_at,
                 branch         = excluded.branch,
@@ -160,6 +164,7 @@ impl Store {
                 active_seconds = excluded.active_seconds,
                 compact_count  = excluded.compact_count,
                 tool_stats     = excluded.tool_stats,
+                status         = excluded.status,
                 updated_at     = excluded.updated_at
             RETURNING id
             "#,
@@ -175,6 +180,7 @@ impl Store {
             active_seconds,
             compact_count,
             tool_stats_json,
+            status,
             now,
         )
         .fetch_one(&self.pool)
@@ -194,7 +200,7 @@ impl Store {
                    event_count,
                    (SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.id) AS turn_count,
                    active_seconds, compact_count,
-                   tool_stats, created_at, updated_at
+                   tool_stats, status, created_at, updated_at
             FROM sessions
             WHERE id = ?
             "#,
@@ -219,6 +225,7 @@ impl Store {
                 r.try_get("active_seconds")?,
                 r.try_get("compact_count")?,
                 r.try_get("tool_stats")?,
+                r.try_get("status")?,
                 r.try_get("created_at")?,
                 r.try_get("updated_at")?,
             )
@@ -235,7 +242,7 @@ impl Store {
                    event_count,
                    (SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.id) AS turn_count,
                    active_seconds, compact_count,
-                   tool_stats, created_at, updated_at
+                   tool_stats, status, created_at, updated_at
             FROM sessions
             ORDER BY started_at DESC
             LIMIT ? OFFSET ?
@@ -263,11 +270,44 @@ impl Store {
                     r.try_get("active_seconds")?,
                     r.try_get("compact_count")?,
                     r.try_get("tool_stats")?,
+                    r.try_get("status")?,
                     r.try_get("created_at")?,
                     r.try_get("updated_at")?,
                 )
             })
             .collect()
+    }
+
+    /// Mark zero-turn open sessions in the same cwd as abandoned.
+    ///
+    /// Called on each `SessionStart` to clean up stale empty sessions left
+    /// behind when Claude Code was started and then resumed without completing
+    /// the prior session.
+    ///
+    /// Only sessions with no turns are abandoned — sessions with real work
+    /// remain open. Returns the count of sessions closed.
+    pub async fn close_stale_sessions(
+        &self,
+        cwd: &str,
+        current_session_id: &str,
+    ) -> Result<i64> {
+        let result = sqlx::query!(
+            r#"
+            UPDATE sessions
+            SET ended_at = started_at, active_seconds = 0, status = 'abandoned'
+            WHERE cwd = ?
+              AND id != ?
+              AND ended_at IS NULL
+              AND (SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.id) = 0
+            "#,
+            cwd,
+            current_session_id,
+        )
+        .execute(&self.pool)
+        .await
+        .context("closing stale sessions")?;
+
+        Ok(result.rows_affected() as i64)
     }
 
     // ── Turns ─────────────────────────────────────────────────────────────────
@@ -996,6 +1036,7 @@ fn build_session(
     active_seconds: i64,
     compact_count: i64,
     tool_stats: String,
+    status: String,
     created_at: String,
     updated_at: String,
 ) -> Result<Session> {
@@ -1012,6 +1053,7 @@ fn build_session(
         active_seconds,
         compact_count,
         tool_stats: parse_tool_stats(&tool_stats)?,
+        status,
         created_at: parse_dt(&created_at)?,
         updated_at: parse_dt(&updated_at)?,
     })
