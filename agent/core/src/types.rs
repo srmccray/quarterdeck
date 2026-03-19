@@ -186,6 +186,14 @@ pub struct ToolStats {
     /// Whether any Write/Edit/Create targeted a doc-pattern file.
     pub has_doc_writes: bool,
 
+    /// Ratio of doc write/create file actions to all write/create file actions.
+    /// 1.0 means ALL writes were to doc files; 0.0 means none were (or there were no writes).
+    pub doc_write_ratio: f32,
+
+    /// Raw count of write/create file actions that targeted doc-pattern files.
+    /// Used to recompute `doc_write_ratio` incrementally. Not exposed to classifiers directly.
+    pub doc_write_count: u32,
+
     /// Whether any file reference was in a test directory.
     /// Detection: path components contain "test", "tests", "spec", "__tests__", "fixtures".
     pub has_test_file_refs: bool,

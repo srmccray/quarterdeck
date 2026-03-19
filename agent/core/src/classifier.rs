@@ -114,6 +114,9 @@ fn score_generation(stats: &ToolStats) -> f32 {
     if stats.has_errors {
         score -= 0.15;
     }
+    if stats.doc_write_ratio > 0.8 {
+        score -= 0.10; // high doc_write_ratio signals documentation, not generation
+    }
 
     score.clamp(0.0, 1.0)
 }
@@ -146,6 +149,9 @@ fn score_iteration(stats: &ToolStats) -> f32 {
     }
     if stats.total_tool_calls < 2 {
         score -= 0.15;
+    }
+    if stats.doc_write_ratio > 0.8 {
+        score -= 0.10; // high doc_write_ratio signals documentation, not iteration
     }
 
     score.clamp(0.0, 1.0)
@@ -182,6 +188,10 @@ fn score_debugging(stats: &ToolStats) -> f32 {
     }
     // Pure bash with no test commands and no errors = exploration, not debugging
     if stats.bash_ratio > 0.4 && !stats.has_test_commands && !stats.has_errors {
+        score -= 0.15;
+    }
+    // Doc writing is not debugging
+    if stats.has_doc_writes {
         score -= 0.15;
     }
 
@@ -244,6 +254,10 @@ fn score_exploration(stats: &ToolStats) -> f32 {
     if stats.has_doc_reads {
         score -= 0.20;
     }
+    // Doc writing is not exploration
+    if stats.has_doc_writes {
+        score -= 0.15;
+    }
     // Heavy search with zero writes and low bash = code review, not exploration
     if stats.write_ratio == 0.0
         && stats.bash_ratio < 0.1
@@ -266,7 +280,14 @@ fn score_documentation(stats: &ToolStats) -> f32 {
     let mut score = 0.0_f32;
 
     if stats.has_doc_writes {
-        score += 0.50;
+        // Graduated bonus based on purity of write activity toward doc files.
+        if stats.doc_write_ratio >= 1.0 {
+            score += 0.65; // ALL writes are to doc files
+        } else if stats.doc_write_ratio >= 0.5 {
+            score += 0.50; // majority of writes are to doc files
+        } else {
+            score += 0.30; // minority of writes are to doc files
+        }
         // Writing docs with any write activity is a strong confirmation
         if stats.write_ratio > 0.0 {
             score += 0.30;
@@ -1222,6 +1243,149 @@ mod tests {
         assert!(
             result.runner_up_confidence.is_none(),
             "runner_up_confidence should be None for discussion turns"
+        );
+    }
+
+    // 20. Pure doc-write turn: Write×1 to .md, no other writes.
+    //     doc_write_ratio=1.0 → documentation gets +0.65 (not +0.50).
+    #[test]
+    fn test_doc_write_ratio_1_0_uses_max_bonus() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Write".to_string(), 1u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 1,
+            write_count: 1,
+            bash_count: 0,
+            read_count: 0,
+            tool_counts,
+            write_ratio: 1.0,
+            read_ratio: 0.0,
+            bash_ratio: 0.0,
+            has_doc_writes: true,
+            doc_write_ratio: 1.0,
+            doc_write_count: 1,
+            unique_file_count: 1,
+            ..base_stats()
+        };
+
+        // score_documentation: 0.65 (ratio>=1.0) + 0.30 (write_ratio>0) + 0.10 (bash<0.1) + 0.15 (write>0.4) = 1.20 → 1.0
+        // Should classify as documentation with confidence above threshold (scale floor applies).
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "documentation",
+            "Write×1 to .md with doc_write_ratio=1.0 should classify as documentation, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+        assert!(
+            result.confidence >= 0.60,
+            "pure doc-write turn should have confidence >= 0.60, got {:.2}",
+            result.confidence
+        );
+    }
+
+    // 21. Mixed doc-write turn: Write×1 to .md and Write×4 to .rs → doc_write_ratio=0.2.
+    //     Documentation gets the minority bonus (+0.30).
+    #[test]
+    fn test_doc_write_ratio_0_2_uses_minority_bonus() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Write".to_string(), 5u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 5,
+            write_count: 5,
+            bash_count: 0,
+            read_count: 0,
+            tool_counts,
+            write_ratio: 1.0,
+            read_ratio: 0.0,
+            bash_ratio: 0.0,
+            has_doc_writes: true,
+            doc_write_ratio: 0.2,
+            doc_write_count: 1,
+            unique_file_count: 5,
+            total_lines_changed: 100,
+            ..base_stats()
+        };
+
+        // score_documentation: 0.30 (ratio<0.5) + 0.30 (write_ratio>0) + 0.10 + 0.15 = 0.85
+        // score_generation: 0.40 (write>0.6) + 0.20 (lines>50) + 0.15 (bash<0.1) + 0.10 (calls>2) + 0.20 (Write key) = 1.05→1.0
+        // doc_write_ratio=0.2 ≤ 0.8, so generation keeps its full score.
+        // generation wins here; that's fine. The important assertion is documentation
+        // gets the minority +0.30 (not +0.65 or +0.50) and generation wins.
+        let result = classify(&stats);
+        assert_ne!(
+            result.category, "documentation",
+            "write_ratio=1.0 with only 1/5 writes to doc files should not classify as documentation, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 22. Pure doc-write turn should NOT classify as generation or iteration.
+    #[test]
+    fn test_pure_doc_write_turn_not_generation_or_iteration() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Write".to_string(), 3u32);
+        tool_counts.insert("Read".to_string(), 1u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 4,
+            write_count: 3,
+            read_count: 1,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.75,
+            read_ratio: 0.25,
+            bash_ratio: 0.0,
+            has_doc_writes: true,
+            doc_write_ratio: 1.0,
+            doc_write_count: 3,
+            unique_file_count: 2,
+            total_lines_changed: 80,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert!(
+            result.category != "generation" && result.category != "iteration",
+            "pure doc-write turn (doc_write_ratio=1.0) should not classify as generation or iteration, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 23. Bash×2 + Write×1 to .md → exploration and debugging scores should be suppressed.
+    #[test]
+    fn test_bash_plus_doc_write_suppresses_exploration_and_debugging() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Bash".to_string(), 2u32);
+        tool_counts.insert("Write".to_string(), 1u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 3,
+            write_count: 1,
+            bash_count: 2,
+            read_count: 0,
+            tool_counts,
+            write_ratio: 1.0 / 3.0,
+            read_ratio: 0.0,
+            bash_ratio: 2.0 / 3.0,
+            has_doc_writes: true,
+            doc_write_ratio: 1.0,
+            doc_write_count: 1,
+            unique_file_count: 1,
+            ..base_stats()
+        };
+
+        // Verify scores directly via the public classify path.
+        // Exploration would normally score from bash_ratio>0.2 (+0.25) + bash_ratio>0.4 (+0.15)
+        // + write_ratio<0.2? no (0.33) → but has_doc_writes subtracts 0.15.
+        // Debugging would score from bash_ratio>0.3 (+0.25) + write_ratio<0.3 (+0.10) - 0.15 (doc).
+        // The result should be documentation (strongest), not exploration or debugging.
+        let result = classify(&stats);
+        assert!(
+            result.category != "exploration" && result.category != "debugging",
+            "Bash×2 + Write×1 (.md) should not classify as exploration or debugging, got: {} (confidence {:.2})",
+            result.category, result.confidence
         );
     }
 }

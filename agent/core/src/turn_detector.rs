@@ -281,6 +281,20 @@ impl TurnAccumulator {
             .await
             .context("inserting raw prompt")?;
 
+        // Extract and store any skill/slash command invocation.
+        if let Some((skill_name, skill_args)) = extract_skill_invocation(&prompt_text) {
+            self.store
+                .insert_skill_invocation(
+                    &turn_id,
+                    &sess.session_id,
+                    &skill_name,
+                    skill_args.as_deref(),
+                    event.occurred_at,
+                )
+                .await
+                .context("inserting skill invocation")?;
+        }
+
         let session_id = sess.session_id.clone();
         sess.open_turn = Some(OpenTurn {
             turn_id: turn_id.clone(),
@@ -354,7 +368,16 @@ impl TurnAccumulator {
             if is_doc_file(&file_ref.path) {
                 match file_ref.action {
                     FileAction::Read => open.stats.has_doc_reads = true,
-                    FileAction::Write | FileAction::Create => open.stats.has_doc_writes = true,
+                    FileAction::Write | FileAction::Create => {
+                        open.stats.has_doc_writes = true;
+                        open.stats.doc_write_count += 1;
+                        // Recompute ratio: doc writes as a fraction of all write tool calls.
+                        open.stats.doc_write_ratio = if open.stats.write_count > 0 {
+                            open.stats.doc_write_count as f32 / open.stats.write_count as f32
+                        } else {
+                            0.0
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -800,6 +823,43 @@ pub fn is_system_prompt(prompt: &str) -> bool {
     trimmed.starts_with("<task-notification>")
         || trimmed.starts_with("<system-reminder>")
         || trimmed.starts_with("<command-message>")
+}
+
+/// Extracts a skill/slash command invocation from Claude Code prompt text.
+///
+/// When an engineer runs a skill (e.g. `/commit`, `/tl:do`), Claude Code
+/// includes a `<command-name>` tag in the `UserPromptSubmit` prompt.
+/// Optionally a `<command-args>` tag carries any arguments the engineer typed.
+///
+/// Returns `Some((skill_name, skill_args))` when a non-empty `<command-name>`
+/// tag is found, where the leading `/` is stripped from the skill name.
+/// Returns `None` when no such tag exists or the extracted name is empty.
+pub fn extract_skill_invocation(prompt: &str) -> Option<(String, Option<String>)> {
+    let name_start = prompt.find("<command-name>")?;
+    let name_content_start = name_start + "<command-name>".len();
+    let name_end = prompt[name_content_start..].find("</command-name>")?;
+    let skill_name = prompt[name_content_start..name_content_start + name_end]
+        .trim()
+        .trim_start_matches('/')
+        .to_string();
+
+    if skill_name.is_empty() {
+        return None;
+    }
+
+    let args = prompt.find("<command-args>").and_then(|args_start| {
+        let args_content_start = args_start + "<command-args>".len();
+        prompt[args_content_start..]
+            .find("</command-args>")
+            .map(|end| {
+                prompt[args_content_start..args_content_start + end]
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+    });
+
+    Some((skill_name, args))
 }
 
 /// Returns `true` if the bash command looks like a test runner invocation.
@@ -3005,6 +3065,154 @@ mod tests {
         assert!(
             duration >= 25_000 && duration <= 35_000,
             "discussion turn duration should be ~30000 ms (next prompt timestamp); got {duration} ms"
+        );
+    }
+
+    // ── extract_skill_invocation ──────────────────────────────────────────────
+
+    #[test]
+    fn test_extract_skill_invocation_strips_leading_slash() {
+        let prompt = "<command-name>/tl:do</command-name>\nsome task description";
+        let result = extract_skill_invocation(prompt);
+        assert!(result.is_some(), "should extract skill from <command-name> tag");
+        let (name, args) = result.unwrap();
+        assert_eq!(name, "tl:do", "leading slash should be stripped from skill name");
+        assert_eq!(args, None, "no <command-args> tag means None args");
+    }
+
+    #[test]
+    fn test_extract_skill_invocation_without_slash() {
+        let prompt = "<command-name>commit</command-name>";
+        let result = extract_skill_invocation(prompt);
+        assert!(result.is_some(), "should extract skill without leading slash");
+        let (name, args) = result.unwrap();
+        assert_eq!(name, "commit", "skill name should match tag contents");
+        assert_eq!(args, None, "no args tag means None");
+    }
+
+    #[test]
+    fn test_extract_skill_invocation_with_args() {
+        let prompt =
+            "<command-name>/review</command-name>\n<command-args>--focus security</command-args>";
+        let result = extract_skill_invocation(prompt);
+        assert!(result.is_some(), "should extract skill with args");
+        let (name, args) = result.unwrap();
+        assert_eq!(name, "review", "skill name should be extracted correctly");
+        assert_eq!(
+            args,
+            Some("--focus security".to_string()),
+            "args should be extracted from <command-args> tag"
+        );
+    }
+
+    #[test]
+    fn test_extract_skill_invocation_returns_none_without_tag() {
+        let prompt = "fix the login bug in auth.rs";
+        let result = extract_skill_invocation(prompt);
+        assert!(
+            result.is_none(),
+            "ordinary prompt without <command-name> tag should return None"
+        );
+    }
+
+    #[test]
+    fn test_extract_skill_invocation_returns_none_for_empty_name() {
+        let prompt = "<command-name>   </command-name>";
+        let result = extract_skill_invocation(prompt);
+        assert!(
+            result.is_none(),
+            "whitespace-only command name should return None"
+        );
+    }
+
+    #[test]
+    fn test_extract_skill_invocation_returns_none_for_slash_only() {
+        // A tag containing only "/" would strip the slash and leave an empty name.
+        let prompt = "<command-name>/</command-name>";
+        let result = extract_skill_invocation(prompt);
+        assert!(
+            result.is_none(),
+            "slash-only command name should return None after stripping"
+        );
+    }
+
+    #[test]
+    fn test_extract_skill_invocation_ignores_empty_args_tag() {
+        let prompt = "<command-name>/status</command-name>\n<command-args>   </command-args>";
+        let result = extract_skill_invocation(prompt);
+        assert!(result.is_some(), "should extract skill");
+        let (name, args) = result.unwrap();
+        assert_eq!(name, "status");
+        assert_eq!(args, None, "whitespace-only args should be treated as None");
+    }
+
+    // ── skill invocation integration ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_skill_invocation_stored_on_user_prompt_submit() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+
+        let key = "skill-inv-test";
+        let start = Utc::now();
+
+        let sess_start = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionStart-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionStart,
+            occurred_at: start,
+            payload: CoreEventPayload::SessionStart(SessionStartPayload { model: None }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        acc.process_event(&sess_start).await.expect("session start");
+
+        let prompt_event = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-1000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: start + chrono::Duration::milliseconds(1000),
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "<command-name>/tl:do</command-name>\n<command-args>finish the auth work</command-args>".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        acc.process_event(&prompt_event).await.expect("prompt submit");
+
+        // Verify the skill_invocations row was written.
+        // Use unquoted sqlx::query_scalar (not the ! macro) to avoid requiring
+        // the offline query cache to be updated for test-only queries.
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM skill_invocations WHERE skill_name = ?",
+        )
+        .bind("tl:do")
+        .fetch_one(acc.store.pool())
+        .await
+        .expect("count query");
+
+        assert_eq!(count, 1, "expected one skill_invocations row for 'tl:do'");
+
+        let row = sqlx::query(
+            "SELECT skill_name, skill_args FROM skill_invocations WHERE skill_name = ?",
+        )
+        .bind("tl:do")
+        .fetch_one(acc.store.pool())
+        .await
+        .expect("fetch row");
+
+        use sqlx::Row as _;
+        let skill_name: String = row.get("skill_name");
+        let skill_args: Option<String> = row.get("skill_args");
+
+        assert_eq!(skill_name, "tl:do");
+        assert_eq!(
+            skill_args,
+            Some("finish the auth work".to_string()),
+            "skill args should be stored"
         );
     }
 }

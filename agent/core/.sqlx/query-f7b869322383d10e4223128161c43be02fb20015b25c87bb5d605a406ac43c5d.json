@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT id, session_id, ordinal, started_at, ended_at, duration_ms,\n                   event_count, tool_stats, intent_label, created_at\n            FROM turns\n            WHERE session_id = ?\n            ORDER BY ordinal ASC\n            ",
+  "query": "\n            SELECT id, session_id, ordinal, started_at, ended_at, duration_ms,\n                   event_count, tool_stats, intent_label, status, created_at\n            FROM turns\n            WHERE id = ?\n            ",
   "describe": {
     "columns": [
       {
@@ -49,8 +49,13 @@
         "type_info": "Text"
       },
       {
-        "name": "created_at",
+        "name": "status",
         "ordinal": 9,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at",
+        "ordinal": 10,
         "type_info": "Text"
       }
     ],
@@ -67,8 +72,9 @@
       false,
       false,
       true,
+      false,
       false
     ]
   },
-  "hash": "8a3dd5857fb13e3ca3fdcaf5ca4ee9aa652621d39fbe178605bd67b6869d3ea3"
+  "hash": "f7b869322383d10e4223128161c43be02fb20015b25c87bb5d605a406ac43c5d"
 }

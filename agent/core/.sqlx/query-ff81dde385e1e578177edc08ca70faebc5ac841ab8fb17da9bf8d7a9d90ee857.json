@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MAX(ordinal) AS \"max_ordinal: i64\" FROM turns WHERE session_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "max_ordinal: i64",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "ff81dde385e1e578177edc08ca70faebc5ac841ab8fb17da9bf8d7a9d90ee857"
+}
