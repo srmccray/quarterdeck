@@ -162,6 +162,12 @@ impl TurnAccumulator {
             String::new()
         };
 
+        // Detect Claude Code's interrupt marker BEFORE any other prompt checks.
+        // When the engineer presses Escape/Ctrl-C, Claude Code prepends this
+        // string to the NEXT UserPromptSubmit.  It signals that the PREVIOUS
+        // turn was interrupted — regardless of how long that turn lasted.
+        let prev_was_interrupted = is_interrupt_prompt(&prompt_text);
+
         let sess = self.sessions.get_mut(&event.session_key).expect("just ensured");
 
         // Close any open turn first — this must happen regardless of whether the
@@ -172,9 +178,7 @@ impl TurnAccumulator {
                 open,
                 &sess.session_id,
                 event.occurred_at,
-                sess.compact_count,
-                &mut sess.event_count,
-                sess.next_ordinal - 1,
+                prev_was_interrupted,
             )
             .await
             .context("closing turn on UserPromptSubmit")?;
@@ -426,15 +430,12 @@ impl TurnAccumulator {
         // Close the open turn if any.
         if let Some(open) = sess.open_turn.take() {
             let turn_id = open.turn_id.clone();
-            let ordinal = sess.next_ordinal - 1;
             close_turn(
                 &self.store,
                 open,
                 &sess.session_id,
                 event.occurred_at,
-                sess.compact_count,
-                &mut sess.event_count,
-                ordinal,
+                false, // no interrupt marker available at session end; use duration fallback
             )
             .await
             .context("closing turn on SessionEnd")?;
@@ -633,9 +634,7 @@ async fn close_turn(
     open: OpenTurn,
     session_id: &str,
     ended_at: DateTime<Utc>,
-    _compact_count: i64,
-    _session_event_count: &mut i64,
-    _ordinal: i64,
+    force_interrupted: bool,
 ) -> Result<()> {
     // For turns with tool-use events, use the last PostToolUse timestamp as
     // the real end time. This excludes user idle/think time between turns from
@@ -648,11 +647,17 @@ async fn close_turn(
         ended_at
     };
     let real_duration_ms = (actual_ended_at - open.started_at).num_milliseconds();
-    let (status, duration_ms) = if open.event_count == 0 && real_duration_ms <= 10_000 {
-        // Short turn with no events = likely interrupted (login failure, network error,
-        // or the session boundary fired before any tool use was captured).  The 10-second
-        // threshold is a heuristic: legitimate conversational exchanges (user gives text
-        // feedback, Claude replies with prose only) typically last 30-60 s or more.
+    let (status, duration_ms) = if force_interrupted {
+        // The next prompt contained "[Request interrupted by user]" — Claude Code's
+        // reliable signal that this turn was cut short by the engineer pressing
+        // Escape or Ctrl-C.  Override regardless of event count or duration.
+        ("interrupted", 0_i64)
+    } else if open.event_count == 0 && real_duration_ms <= 10_000 {
+        // Fallback heuristic: short turn with no events = likely interrupted (login
+        // failure, network error, or the session boundary fired before any tool use
+        // was captured).  The 10-second threshold is a heuristic: legitimate
+        // conversational exchanges (user gives text feedback, Claude replies with
+        // prose only) typically last 30-60 s or more.
         ("interrupted", 0_i64)
     } else {
         // Either the turn has tool-use events (normal turn), or it is a zero-tool-call
@@ -728,6 +733,21 @@ pub fn update_tool_stats(stats: &mut ToolStats, payload: &PostToolUsePayload) {
 }
 
 // ── Detection helpers ─────────────────────────────────────────────────────────
+
+/// Returns `true` if the prompt begins with Claude Code's interrupt marker.
+///
+/// When an engineer presses Escape or Ctrl-C to interrupt Claude, Claude Code
+/// prepends `[Request interrupted by user]` to the very next `UserPromptSubmit`
+/// event.  This marker appears at the START of the raw prompt text, before any
+/// `<command-message>` tags or other content.
+///
+/// This must be checked BEFORE `extract_user_interrupt` and `is_system_prompt`
+/// because those checks key on different parts of the prompt structure.  The
+/// interrupt marker applies to the PREVIOUS turn (the one being closed), not
+/// to the new turn being opened.
+pub fn is_interrupt_prompt(prompt: &str) -> bool {
+    prompt.trim_start().starts_with("[Request interrupted by user]")
+}
 
 /// Extract the user message from a mid-turn interrupt wrapped in a `<system-reminder>`.
 ///
@@ -1381,6 +1401,338 @@ mod tests {
             raw,
             Some("please add a comment here".to_string()),
             "raw_prompts should store the extracted user message, not the system-reminder wrapper"
+        );
+    }
+
+    // ── Unit tests for is_interrupt_prompt ───────────────────────────────────
+
+    #[test]
+    fn test_is_interrupt_prompt_detects_marker_at_start() {
+        let prompt = "[Request interrupted by user]\n\nfix the login bug";
+        assert!(
+            is_interrupt_prompt(prompt),
+            "should detect interrupt marker at prompt start"
+        );
+    }
+
+    #[test]
+    fn test_is_interrupt_prompt_detects_marker_with_leading_whitespace() {
+        let prompt = "  [Request interrupted by user]\nsome follow-up";
+        assert!(
+            is_interrupt_prompt(prompt),
+            "should detect interrupt marker after leading whitespace"
+        );
+    }
+
+    #[test]
+    fn test_is_interrupt_prompt_returns_false_for_plain_prompt() {
+        let prompt = "implement the feature described in the spec";
+        assert!(
+            !is_interrupt_prompt(prompt),
+            "should return false for a plain engineer prompt"
+        );
+    }
+
+    #[test]
+    fn test_is_interrupt_prompt_returns_false_for_system_reminder() {
+        let prompt = "<system-reminder>\nThe task tools haven't been used recently.\n</system-reminder>";
+        assert!(
+            !is_interrupt_prompt(prompt),
+            "should return false for a system-reminder prompt"
+        );
+    }
+
+    // ── Integration tests for interrupt marker → status = "interrupted" ───────
+
+    /// Turn with 0 events, 14.6s duration, followed by interrupt marker prompt
+    /// → previous turn status must be "interrupted".
+    #[tokio::test]
+    async fn test_classification_long_zero_event_turn_interrupted_via_marker() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "interrupt-marker-long";
+
+        // Turn 1: starts at t=0, no tool events, 14 600 ms duration (> 10 s heuristic).
+        let start = Utc::now();
+
+        let turn1_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: start,
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "implement the auth feature".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        // Turn 2 prompt arrives 14 600 ms later WITH the interrupt marker.
+        let interrupt_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-14600"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: start + chrono::Duration::milliseconds(14_600),
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "[Request interrupted by user]\n\nactually skip that".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        let session_end = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionEnd-20000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: start + chrono::Duration::milliseconds(20_000),
+            payload: CoreEventPayload::SessionEnd(crate::types::SessionEndPayload {
+                total_turns: Some(2),
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        for event in &[turn1_prompt, interrupt_prompt, session_end] {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        // Turn 1 was the 14.6 s turn that got interrupted.
+        let turn1 = turns.iter().find(|t| t.ordinal == 1).expect("turn 1 must exist");
+        assert_eq!(
+            turn1.status, "interrupted",
+            "turn with 0 events and 14.6s duration must be 'interrupted' when marker detected; \
+             got '{}'",
+            turn1.status
+        );
+        assert_eq!(
+            turn1.duration_ms,
+            Some(0),
+            "interrupted turn must have duration_ms = 0"
+        );
+    }
+
+    /// Turn with 3 tool-use events followed by an interrupt marker prompt
+    /// → status must still be "interrupted".
+    #[tokio::test]
+    async fn test_classification_turn_with_tool_events_interrupted_via_marker() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "interrupt-marker-with-tools";
+
+        let start = Utc::now();
+
+        let turn1_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: start,
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "refactor the database module".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        // Three tool-use events on turn 1.
+        let t1 = tool_use_event(key, "Read", 1_000);
+        let t2 = tool_use_event(key, "Edit", 2_000);
+        let t3 = tool_use_event(key, "Bash", 3_000);
+
+        // Interrupt marker on the closing prompt.
+        let interrupt_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-5000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: start + chrono::Duration::milliseconds(5_000),
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "[Request interrupted by user]\n\nstop, revert everything".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        let session_end = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionEnd-10000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: start + chrono::Duration::milliseconds(10_000),
+            payload: CoreEventPayload::SessionEnd(crate::types::SessionEndPayload {
+                total_turns: Some(2),
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        for event in &[turn1_prompt, t1, t2, t3, interrupt_prompt, session_end] {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        let turn1 = turns.iter().find(|t| t.ordinal == 1).expect("turn 1 must exist");
+        assert_eq!(
+            turn1.status, "interrupted",
+            "turn with 3 tool events must be 'interrupted' when marker detected; got '{}'",
+            turn1.status
+        );
+        assert_eq!(
+            turn1.duration_ms,
+            Some(0),
+            "interrupted turn with tool events must have duration_ms = 0"
+        );
+    }
+
+    /// Turn with 0 events, 30s duration, followed by a normal prompt (no interrupt marker)
+    /// → status must be "completed" (no regression).
+    #[tokio::test]
+    async fn test_classification_long_zero_event_turn_completed_without_marker() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "no-interrupt-marker-long";
+
+        let start = Utc::now();
+
+        let turn1_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: start,
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "explain what this module does".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        // Normal follow-up prompt after 30s — no interrupt marker.
+        let turn2_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-30000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: start + chrono::Duration::milliseconds(30_000),
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "now add documentation for it".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        let session_end = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionEnd-35000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: start + chrono::Duration::milliseconds(35_000),
+            payload: CoreEventPayload::SessionEnd(crate::types::SessionEndPayload {
+                total_turns: Some(2),
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        for event in &[turn1_prompt, turn2_prompt, session_end] {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        let turn1 = turns.iter().find(|t| t.ordinal == 1).expect("turn 1 must exist");
+        assert_eq!(
+            turn1.status, "completed",
+            "turn with 0 events and 30s duration (no marker) must be 'completed'; got '{}'",
+            turn1.status
+        );
+    }
+
+    /// Turn with 0 events, 3s duration, no interrupt marker
+    /// → status must be "interrupted" (existing duration-based fallback preserved).
+    #[tokio::test]
+    async fn test_classification_short_zero_event_turn_interrupted_by_duration_fallback() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "duration-fallback-short";
+
+        let start = Utc::now();
+
+        let turn1_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: start,
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "do something quick".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        // Normal follow-up after only 3s — no interrupt marker.
+        let turn2_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-3000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: start + chrono::Duration::milliseconds(3_000),
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "never mind, do this instead".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        let session_end = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionEnd-8000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: start + chrono::Duration::milliseconds(8_000),
+            payload: CoreEventPayload::SessionEnd(crate::types::SessionEndPayload {
+                total_turns: Some(2),
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        for event in &[turn1_prompt, turn2_prompt, session_end] {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        let turn1 = turns.iter().find(|t| t.ordinal == 1).expect("turn 1 must exist");
+        assert_eq!(
+            turn1.status, "interrupted",
+            "turn with 0 events and 3s duration (no marker) must be 'interrupted' via fallback; \
+             got '{}'",
+            turn1.status
+        );
+        assert_eq!(
+            turn1.duration_ms,
+            Some(0),
+            "duration-fallback interrupted turn must have duration_ms = 0"
         );
     }
 
