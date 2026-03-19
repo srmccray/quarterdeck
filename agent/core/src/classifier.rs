@@ -305,7 +305,7 @@ fn scale_factor(event_count: u32) -> f32 {
 fn compute_confidence(winner_score: f32, runner_up_score: f32, event_count: u32) -> f32 {
     let scale = scale_factor(event_count);
     let gap = winner_score - runner_up_score;
-    let signal_strength = (winner_score * 0.6 + gap * 0.4).clamp(0.0, 1.0);
+    let signal_strength = (winner_score * 0.8 + gap * 0.2).clamp(0.0, 1.0);
     (scale * signal_strength).clamp(0.0, 1.0)
 }
 
@@ -627,7 +627,8 @@ mod tests {
             unique_file_count: 4,
             ..base_stats()
         };
-        // testing=0.90, runner_up (iteration)≈0.70, confidence ≥ 0.62
+        // testing=0.90, runner_up (iteration)≈0.70, gap=0.20
+        // signal=0.90*0.8+0.20*0.2=0.76; scale(8-12)=0.92 → conf≈0.70
 
         let result = classify(&stats);
         assert_eq!(
@@ -692,7 +693,7 @@ mod tests {
         };
         // documentation = 0.50 + 0.20 + 0.10 + 0.15 = 0.95
         // generation    = 0(write≤0.6) + 0(lines<50) + 0.15 + 0.10 + 0.20 = 0.45
-        // gap = 0.50 → signal = 0.95*0.6 + 0.50*0.4 = 0.77; scale(10)=0.92 → conf=0.71
+        // gap = 0.50 → signal = 0.95*0.8 + 0.50*0.2 = 0.86; scale(10)=0.92 → conf≈0.79
 
         let result = classify(&stats);
         assert_eq!(
