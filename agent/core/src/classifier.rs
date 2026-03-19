@@ -375,6 +375,41 @@ fn score_code_review(stats: &ToolStats) -> f32 {
     score.clamp(0.0, 1.0)
 }
 
+fn score_planning(stats: &ToolStats) -> f32 {
+    let mut score = 0.0_f32;
+
+    // Primary signal: task management bash commands are a very strong positive indicator.
+    // Score is intentionally high (0.70) to beat exploration, which also scores from bash_ratio.
+    if stats.has_task_management_commands {
+        score += 0.70;
+    }
+    if stats.bash_ratio > 0.5 {
+        score += 0.15;
+    }
+    if stats.write_ratio == 0.0 {
+        score += 0.10;
+    }
+
+    // Penalties: code-related signals disqualify planning
+    if stats.has_test_commands {
+        score -= 0.30;
+    }
+    if stats.has_build_commands {
+        score -= 0.30;
+    }
+    if stats.write_ratio > 0.2 {
+        score -= 0.25;
+    }
+    if stats.has_errors {
+        score -= 0.20;
+    }
+    if stats.read_ratio > 0.5 {
+        score -= 0.15;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
 // ── Confidence formula ────────────────────────────────────────────────────────
 
 fn scale_factor(event_count: u32) -> f32 {
@@ -421,6 +456,9 @@ fn generate_evidence(stats: &ToolStats, winning_category: &str, confidence: f32)
     if stats.has_build_commands {
         parts.push("Build commands detected in Bash invocations".to_string());
     }
+    if stats.has_task_management_commands {
+        parts.push("Task management commands detected in Bash invocations".to_string());
+    }
     if stats.has_doc_reads {
         parts.push("Documentation files read (*.md, *.txt, README*)".to_string());
     }
@@ -448,6 +486,15 @@ fn generate_evidence(stats: &ToolStats, winning_category: &str, confidence: f32)
             if bash_count > 2 {
                 parts.push(format!(
                     "{} Bash invocations with low write ratio",
+                    bash_count
+                ));
+            }
+        }
+        "planning" => {
+            let bash_count = stats.tool_counts.get("Bash").copied().unwrap_or(0);
+            if bash_count > 0 {
+                parts.push(format!(
+                    "{} Bash invocations with task/issue management commands",
                     bash_count
                 ));
             }
@@ -522,6 +569,7 @@ pub fn classify(stats: &ToolStats) -> ClassificationResult {
         ("exploration", score_exploration(stats)),
         ("documentation", score_documentation(stats)),
         ("code_review", score_code_review(stats)),
+        ("planning", score_planning(stats)),
     ];
 
     // Sort descending by score, then alphabetically for stability on ties
@@ -1385,6 +1433,95 @@ mod tests {
         assert!(
             result.category != "exploration" && result.category != "debugging",
             "Bash×2 + Write×1 (.md) should not classify as exploration or debugging, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 21. Planning: 5 bash commands containing task management verbs + nouns → planning ≥ 0.60
+    #[test]
+    fn test_planning_task_management_commands_classify_as_planning() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Bash".to_string(), 5u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 5,
+            read_count: 0,
+            write_count: 0,
+            bash_count: 5,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 0.0,
+            bash_ratio: 1.0,
+            has_task_management_commands: true,
+            unique_file_count: 0,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "planning",
+            "5 bash task management commands should classify as planning, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+        assert!(
+            result.confidence >= 0.60,
+            "planning confidence should be >= 0.60, got {:.2}",
+            result.confidence
+        );
+    }
+
+    // 22. Planning does not fire for git commands (no task management nouns)
+    #[test]
+    fn test_planning_does_not_fire_for_git_commands() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Bash".to_string(), 5u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 5,
+            read_count: 0,
+            write_count: 0,
+            bash_count: 5,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 0.0,
+            bash_ratio: 1.0,
+            has_task_management_commands: false,
+            unique_file_count: 0,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_ne!(
+            result.category, "planning",
+            "git push/rebase commands should NOT classify as planning, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 23. Planning does not fire for package install commands
+    #[test]
+    fn test_planning_does_not_fire_for_package_installs() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Bash".to_string(), 3u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 3,
+            read_count: 0,
+            write_count: 0,
+            bash_count: 3,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 0.0,
+            bash_ratio: 1.0,
+            has_task_management_commands: false,
+            unique_file_count: 0,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_ne!(
+            result.category, "planning",
+            "brew install / npm install should NOT classify as planning, got: {} (confidence {:.2})",
             result.category, result.confidence
         );
     }

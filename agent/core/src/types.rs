@@ -198,6 +198,11 @@ pub struct ToolStats {
     /// Detection: path components contain "test", "tests", "spec", "__tests__", "fixtures".
     pub has_test_file_refs: bool,
 
+    /// Whether any Bash command appeared to be a task/issue management operation.
+    /// Detection: action verb (create, close, update, assign, comment, etc.) paired
+    /// with a domain noun (issue, task, ticket, epic, sprint, backlog, tack, etc.).
+    pub has_task_management_commands: bool,
+
     /// Whether any tool invocation in this turn had errors.
     pub has_errors: bool,
 

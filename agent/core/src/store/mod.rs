@@ -1687,7 +1687,7 @@ mod tests {
             .await
             .expect("count");
 
-        assert_eq!(count, 9, "9 categories seeded by migration 103");
+        assert_eq!(count, 10, "10 categories seeded by migrations 103 and 113");
     }
 
     #[tokio::test]
@@ -1711,6 +1711,7 @@ mod tests {
             "exploration",
             "generation",
             "iteration",
+            "planning",
             "testing",
             "unclassified",
         ];

@@ -751,6 +751,9 @@ pub fn update_tool_stats(stats: &mut ToolStats, payload: &PostToolUsePayload) {
             if is_build_command(cmd) {
                 stats.has_build_commands = true;
             }
+            if is_task_management_command(cmd) {
+                stats.has_task_management_commands = true;
+            }
         }
     }
 }
@@ -917,6 +920,56 @@ pub fn is_build_command(cmd: &str) -> bool {
             cmd.contains(p)
         }
     })
+}
+
+/// Returns `true` if the bash command looks like a task/issue management operation.
+///
+/// Detection uses two strategies:
+///
+/// 1. **Action + noun pairing** (tool-agnostic): an action verb (create, close, update, …)
+///    paired with a domain noun (issue, task, ticket, epic, …). Matches `gh issue create`,
+///    `jira create epic`, `tk close --bug`, etc.
+///
+/// 2. **Known CLI prefix** (pragmatic): well-known task management CLIs (`tk `, `gh issue`,
+///    `gh pr `, `jira `) where the CLI name itself is the signal. This handles `tk create`
+///    invocations where the task noun isn't present in the command string.
+pub fn is_task_management_command(command: &str) -> bool {
+    let lower = command.to_lowercase();
+
+    // Strategy 1: action verb + domain noun (tool-agnostic).
+    let actions = [
+        "create", "close", "update", "assign", "comment", "label", "triage", "prioritize",
+        "move", "link",
+    ];
+
+    let nouns = [
+        "issue", "task", "ticket", "bug", "epic", "milestone", "sprint", "backlog", "story",
+        "tack", "card", "item",
+        "pull-request", "pr ",  // trailing space distinguishes "pr " from "print", "practice", etc.
+    ];
+
+    let has_action = actions.iter().any(|a| lower.contains(a));
+    let has_noun = nouns.iter().any(|n| lower.contains(n));
+
+    if has_action && has_noun {
+        return true;
+    }
+
+    // Strategy 2: known task management CLI prefixes.
+    // `tk ` is the Tacks CLI; `gh issue` and `gh pr ` are GitHub CLI issue/PR subcommands.
+    let known_cli_prefixes = ["tk ", "gh issue", "gh pr ", "jira "];
+    if known_cli_prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
+        // Require at least one action verb to avoid matching passive reads like `tk list`.
+        // But management subcommands (create, close, update, comment) are considered writes;
+        // list/show/inspect are passive and excluded.
+        let management_subcommands = [
+            "create", "close", "update", "assign", "comment", "label", "move", "link",
+            "dep ", "reopen", "prioritize",
+        ];
+        return management_subcommands.iter().any(|sub| lower.contains(sub));
+    }
+
+    false
 }
 
 /// Returns `true` if the path looks like a documentation file.
@@ -3213,6 +3266,128 @@ mod tests {
             skill_args,
             Some("finish the auth work".to_string()),
             "skill args should be stored"
+        );
+    }
+
+    // ── is_task_management_command tests ──────────────────────────────────────
+
+    #[test]
+    fn test_is_task_management_command_tk_create() {
+        assert!(
+            is_task_management_command("tk create \"Fix the bug\""),
+            "tk create with 'task' context should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_gh_issue_create() {
+        assert!(
+            is_task_management_command("gh issue create --title \"Fix\""),
+            "gh issue create should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_update_ticket() {
+        assert!(
+            is_task_management_command("update ticket status to done"),
+            "update + ticket should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_close_epic() {
+        assert!(
+            is_task_management_command("tk close --epic main-epic"),
+            "close + epic should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_git_push_returns_false() {
+        assert!(
+            !is_task_management_command("git push origin main"),
+            "git push origin main should return false"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_cargo_build_returns_false() {
+        assert!(
+            !is_task_management_command("cargo build --release"),
+            "cargo build should return false"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_git_rebase_returns_false() {
+        assert!(
+            !is_task_management_command("git rebase -i HEAD~3"),
+            "git rebase should return false"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_npm_install_returns_false() {
+        assert!(
+            !is_task_management_command("npm install --save-dev prettier"),
+            "npm install should return false"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_tk_create_epic() {
+        assert!(
+            is_task_management_command("tk create \"Fix login\" -t epic"),
+            "tk create with 'epic' noun tag should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_tk_close_via_cli_prefix() {
+        assert!(
+            is_task_management_command("tk close tk-42 --reason done"),
+            "tk close should match via known CLI prefix + close subcommand"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_tk_list_returns_false() {
+        assert!(
+            !is_task_management_command("tk list"),
+            "tk list is a passive read, not a management action — should return false"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_assign_issue() {
+        assert!(
+            is_task_management_command("gh issue assign 42 --assignee @me"),
+            "assign + issue should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_pr_link() {
+        assert!(
+            is_task_management_command("link pr #123 to issue #456"),
+            "link + pr should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_action_only_returns_false() {
+        assert!(
+            !is_task_management_command("create a new function"),
+            "action without domain noun should return false"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_noun_only_returns_false() {
+        assert!(
+            !is_task_management_command("show backlog"),
+            "domain noun without matching action should return false"
         );
     }
 }
