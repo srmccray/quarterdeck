@@ -152,9 +152,17 @@ impl TurnAccumulator {
         // captures started mid-session).
         self.ensure_session(event).await?;
 
+        // Extract the prompt text before borrowing sess mutably.
+        let prompt_text = if let CoreEventPayload::UserPromptSubmit(ref p) = event.payload {
+            p.prompt_text.clone()
+        } else {
+            String::new()
+        };
+
         let sess = self.sessions.get_mut(&event.session_key).expect("just ensured");
 
-        // Close any open turn first.
+        // Close any open turn first — this must happen regardless of whether the
+        // incoming prompt is system-generated, because the previous turn is real.
         if let Some(open) = sess.open_turn.take() {
             close_turn(
                 &self.store,
@@ -169,7 +177,43 @@ impl TurnAccumulator {
             .context("closing turn on UserPromptSubmit")?;
         }
 
-        // Open a new turn.
+        // System-generated prompts (task notifications, reminders, command messages)
+        // are recorded but closed immediately with status = "system" and duration_ms = 0.
+        // They do NOT become the open_turn so subsequent tool events don't accumulate on them.
+        // TODO: Once dogfooding validates the detection heuristic, skip turn creation entirely
+        // for system prompts instead of recording them. These are noise, not signal.
+        if is_system_prompt(&prompt_text) {
+            let ordinal = sess.next_ordinal;
+            sess.next_ordinal += 1;
+            sess.event_count += 1;
+
+            let turn_id = self
+                .store
+                .upsert_turn(
+                    &sess.session_id,
+                    ordinal,
+                    event.occurred_at,
+                    Some(event.occurred_at),
+                    Some(0),
+                    0,
+                    &ToolStats::default(),
+                    None,
+                    Some("system"),
+                )
+                .await
+                .context("upserting system turn")?;
+
+            // Store the raw prompt for dogfooding visibility.
+            self.store
+                .insert_raw_prompt(&turn_id, &sess.session_id, &prompt_text, event.occurred_at)
+                .await
+                .context("inserting raw prompt for system turn")?;
+
+            // open_turn remains None — system turns don't accumulate events.
+            return Ok(Some(TurnUpdate::TurnClosed { turn_id }));
+        }
+
+        // Open a new turn for normal (non-system) prompts.
         let ordinal = sess.next_ordinal;
         sess.next_ordinal += 1;
         sess.event_count += 1;
@@ -191,12 +235,10 @@ impl TurnAccumulator {
             .context("upserting new turn")?;
 
         // Store the raw prompt.
-        if let CoreEventPayload::UserPromptSubmit(ref p) = event.payload {
-            self.store
-                .insert_raw_prompt(&turn_id, &sess.session_id, &p.prompt_text, event.occurred_at)
-                .await
-                .context("inserting raw prompt")?;
-        }
+        self.store
+            .insert_raw_prompt(&turn_id, &sess.session_id, &prompt_text, event.occurred_at)
+            .await
+            .context("inserting raw prompt")?;
 
         let session_id = sess.session_id.clone();
         sess.open_turn = Some(OpenTurn {
@@ -618,6 +660,20 @@ pub fn update_tool_stats(stats: &mut ToolStats, payload: &PostToolUsePayload) {
 }
 
 // ── Detection helpers ─────────────────────────────────────────────────────────
+
+/// Returns `true` if the prompt is system-generated rather than typed by an engineer.
+///
+/// Claude Code fires `UserPromptSubmit` for both real engineer prompts and
+/// system-injected messages (task notifications, context reminders, command
+/// messages). System prompts start with a recognised XML tag and should be
+/// recorded with `status = "system"` rather than going through the normal
+/// turn lifecycle.
+pub fn is_system_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start();
+    trimmed.starts_with("<task-notification>")
+        || trimmed.starts_with("<system-reminder>")
+        || trimmed.starts_with("<command-message>")
+}
 
 /// Returns `true` if the bash command looks like a test runner invocation.
 pub fn is_test_command(cmd: &str) -> bool {
@@ -1910,5 +1966,275 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── System prompt detection unit tests ───────────────────────────────────
+
+    #[test]
+    fn test_is_system_prompt_detects_task_notification() {
+        assert!(
+            is_system_prompt("<task-notification>You have a new task</task-notification>"),
+            "task-notification tag should be detected as system prompt"
+        );
+    }
+
+    #[test]
+    fn test_is_system_prompt_detects_system_reminder() {
+        assert!(
+            is_system_prompt("<system-reminder>Remember to do X</system-reminder>"),
+            "system-reminder tag should be detected as system prompt"
+        );
+    }
+
+    #[test]
+    fn test_is_system_prompt_detects_command_message() {
+        assert!(
+            is_system_prompt("<command-message>run tests</command-message>"),
+            "command-message tag should be detected as system prompt"
+        );
+    }
+
+    #[test]
+    fn test_is_system_prompt_with_leading_whitespace() {
+        assert!(
+            is_system_prompt("  \n<task-notification>task</task-notification>"),
+            "leading whitespace before tag should still be detected as system prompt"
+        );
+    }
+
+    #[test]
+    fn test_is_system_prompt_does_not_match_normal_prompts() {
+        assert!(!is_system_prompt("fix the auth bug"), "normal prompt is not a system prompt");
+        assert!(!is_system_prompt(""), "empty string is not a system prompt");
+        assert!(
+            !is_system_prompt("implement the feature from the task-notification"),
+            "prompt containing tag text mid-sentence is not a system prompt"
+        );
+    }
+
+    // ── System prompt lifecycle integration tests ─────────────────────────────
+
+    /// A UserPromptSubmit with a task-notification prompt creates a turn with
+    /// status = "system" and duration_ms = 0, and does NOT leave an open turn.
+    #[tokio::test]
+    async fn test_system_prompt_creates_system_turn_with_zero_duration() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "system-prompt-session";
+
+        let session_start = session_start_event(key);
+        let system_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-system-100"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(100),
+            payload: CoreEventPayload::UserPromptSubmit(
+                crate::types::UserPromptSubmitPayload {
+                    prompt_text: "<task-notification>Task #42 assigned</task-notification>"
+                        .to_string(),
+                    token_count: None,
+                },
+            ),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        acc.process_event(&session_start).await.expect("SessionStart");
+        let update = acc.process_event(&system_prompt).await.expect("system prompt");
+
+        // Should return TurnClosed (system turn immediately closed).
+        assert!(
+            matches!(update, Some(TurnUpdate::TurnClosed { .. })),
+            "system prompt should return TurnClosed, got {:?}",
+            update
+        );
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns =
+            acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        assert_eq!(turns.len(), 1, "should have exactly 1 turn (the system turn)");
+        let turn = &turns[0];
+        assert_eq!(
+            turn.status, "system",
+            "system prompt turn status should be 'system', got '{}'",
+            turn.status
+        );
+        assert_eq!(
+            turn.duration_ms,
+            Some(0),
+            "system turn duration_ms should be 0, got {:?}",
+            turn.duration_ms
+        );
+        assert_eq!(
+            turn.event_count, 0,
+            "system turn should have event_count=0"
+        );
+    }
+
+    /// Tool use events after a system prompt do NOT accumulate on the system turn.
+    /// The system turn stays closed with event_count=0.
+    #[tokio::test]
+    async fn test_tool_use_after_system_prompt_does_not_accumulate_on_system_turn() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "system-prompt-no-accum";
+
+        let session_start = session_start_event(key);
+        let system_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-system-100"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(100),
+            payload: CoreEventPayload::UserPromptSubmit(
+                crate::types::UserPromptSubmitPayload {
+                    prompt_text: "<system-reminder>Check your context</system-reminder>"
+                        .to_string(),
+                    token_count: None,
+                },
+            ),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        let tool_ev = tool_use_event(key, "Read", 200);
+        let end = session_end_event(key);
+
+        acc.process_event(&session_start).await.expect("SessionStart");
+        acc.process_event(&system_prompt).await.expect("system prompt");
+        acc.process_event(&tool_ev).await.expect("PostToolUse after system prompt");
+        acc.process_event(&end).await.expect("SessionEnd");
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns =
+            acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        // Only the system turn should exist — the tool use after a system prompt
+        // has no open turn to accumulate on.
+        assert_eq!(turns.len(), 1, "only the system turn should exist");
+        assert_eq!(turns[0].status, "system", "the only turn should be the system turn");
+        assert_eq!(
+            turns[0].event_count, 0,
+            "system turn event_count must remain 0 after subsequent tool use"
+        );
+    }
+
+    /// A normal UserPromptSubmit after a system prompt correctly creates a new
+    /// open turn with status = "active".
+    #[tokio::test]
+    async fn test_normal_prompt_after_system_prompt_creates_active_turn() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "system-then-normal";
+
+        let session_start = session_start_event(key);
+        let system_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-system-100"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(100),
+            payload: CoreEventPayload::UserPromptSubmit(
+                crate::types::UserPromptSubmitPayload {
+                    prompt_text: "<task-notification>New task</task-notification>".to_string(),
+                    token_count: None,
+                },
+            ),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        let normal_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-normal-200"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(200),
+            payload: CoreEventPayload::UserPromptSubmit(
+                crate::types::UserPromptSubmitPayload {
+                    prompt_text: "fix the auth bug".to_string(),
+                    token_count: None,
+                },
+            ),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        let end = session_end_event(key);
+
+        // Tool use on the normal turn ensures it closes as "completed" regardless of duration.
+        let tool_ev = tool_use_event(key, "Read", 300);
+
+        acc.process_event(&session_start).await.expect("SessionStart");
+        let sys_update = acc.process_event(&system_prompt).await.expect("system prompt");
+        let normal_update = acc.process_event(&normal_prompt).await.expect("normal prompt");
+        acc.process_event(&tool_ev).await.expect("tool use on normal turn");
+        acc.process_event(&end).await.expect("SessionEnd");
+
+        assert!(
+            matches!(sys_update, Some(TurnUpdate::TurnClosed { .. })),
+            "system prompt should emit TurnClosed"
+        );
+        assert!(
+            matches!(normal_update, Some(TurnUpdate::TurnStarted { .. })),
+            "normal prompt after system should emit TurnStarted"
+        );
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns =
+            acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        assert_eq!(turns.len(), 2, "should have 2 turns: system + normal");
+        assert_eq!(turns[0].status, "system", "turn 1 should be system");
+        assert_eq!(turns[1].status, "completed", "turn 2 should be completed");
+        assert_eq!(turns[0].ordinal, 1, "system turn is ordinal 1");
+        assert_eq!(turns[1].ordinal, 2, "normal turn is ordinal 2");
+    }
+
+    /// A real open turn before a system prompt is still closed correctly.
+    #[tokio::test]
+    async fn test_preceding_open_turn_closed_before_system_prompt() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "real-then-system";
+
+        let session_start = session_start_event(key);
+        let real_prompt = user_prompt_event(key, 100);
+        let tool_ev = tool_use_event(key, "Read", 200);
+        let system_prompt = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-system-300"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: Utc::now() + chrono::Duration::milliseconds(300),
+            payload: CoreEventPayload::UserPromptSubmit(
+                crate::types::UserPromptSubmitPayload {
+                    prompt_text: "<system-reminder>reminder text</system-reminder>".to_string(),
+                    token_count: None,
+                },
+            ),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        let end = session_end_event(key);
+
+        acc.process_event(&session_start).await.expect("SessionStart");
+        acc.process_event(&real_prompt).await.expect("real prompt");
+        acc.process_event(&tool_ev).await.expect("tool use");
+        acc.process_event(&system_prompt).await.expect("system prompt");
+        acc.process_event(&end).await.expect("SessionEnd");
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns =
+            acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        assert_eq!(turns.len(), 2, "should have 2 turns: real + system");
+
+        let real_turn = &turns[0];
+        assert_eq!(real_turn.status, "completed", "real turn should be completed");
+        assert_eq!(real_turn.event_count, 1, "real turn should have 1 event (the Read)");
+
+        let system_turn = &turns[1];
+        assert_eq!(system_turn.status, "system", "second turn should be system");
+        assert_eq!(system_turn.event_count, 0, "system turn should have 0 events");
     }
 }
