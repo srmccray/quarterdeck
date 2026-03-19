@@ -67,6 +67,9 @@ struct OpenTurn {
     /// Paths already counted in `unique_file_count` (deduplication).
     seen_paths: HashSet<String>,
     event_count: i64,
+    /// Timestamp of the last PostToolUse event. Used as the actual turn end
+    /// time so that user idle/think time between turns is excluded from duration.
+    last_event_at: Option<DateTime<Utc>>,
 }
 
 // ── Implementation ────────────────────────────────────────────────────────────
@@ -283,6 +286,7 @@ impl TurnAccumulator {
             file_refs: Vec::new(),
             seen_paths: HashSet::new(),
             event_count: 0,
+            last_event_at: None,
         });
 
         Ok(Some(TurnUpdate::TurnStarted {
@@ -320,6 +324,7 @@ impl TurnAccumulator {
 
         open.event_count += 1;
         sess.event_count += 1;
+        open.last_event_at = Some(event.occurred_at);
 
         // Update ToolStats in-memory.
         update_tool_stats(&mut open.stats, payload);
@@ -580,6 +585,9 @@ impl TurnAccumulator {
                 file_refs: Vec::new(), // new refs accumulate here; batch-inserted on close
                 seen_paths,
                 event_count: turn.event_count,
+                // last_event_at is not persisted; subsequent PostToolUse events
+                // in this process will update it going forward.
+                last_event_at: None,
             })
         } else {
             None
@@ -629,7 +637,17 @@ async fn close_turn(
     _session_event_count: &mut i64,
     _ordinal: i64,
 ) -> Result<()> {
-    let real_duration_ms = (ended_at - open.started_at).num_milliseconds();
+    // For turns with tool-use events, use the last PostToolUse timestamp as
+    // the real end time. This excludes user idle/think time between turns from
+    // the duration measurement. For discussion turns (0 events), there is no
+    // better signal so we fall back to the provided ended_at (next prompt or
+    // session end timestamp).
+    let actual_ended_at = if open.event_count > 0 {
+        open.last_event_at.unwrap_or(ended_at)
+    } else {
+        ended_at
+    };
+    let real_duration_ms = (actual_ended_at - open.started_at).num_milliseconds();
     let (status, duration_ms) = if open.event_count == 0 && real_duration_ms <= 10_000 {
         // Short turn with no events = likely interrupted (login failure, network error,
         // or the session boundary fired before any tool use was captured).  The 10-second
@@ -648,7 +666,7 @@ async fn close_turn(
             session_id,
             open.ordinal,
             open.started_at,
-            Some(ended_at),
+            Some(actual_ended_at),
             Some(duration_ms),
             open.event_count,
             &open.stats,
@@ -2464,5 +2482,177 @@ mod tests {
         let system_turn = &turns[1];
         assert_eq!(system_turn.status, "system", "second turn should be system");
         assert_eq!(system_turn.event_count, 0, "system turn should have 0 events");
+    }
+
+    /// Turn duration uses the last PostToolUse timestamp, not the next UserPromptSubmit.
+    ///
+    /// Timeline:
+    ///   t=0ms:     UserPromptSubmit (turn 1 starts)
+    ///   t=5000ms:  PostToolUse      (last tool call — real end of agent work)
+    ///   t=60000ms: UserPromptSubmit (user waited 55 s to respond — turn 1 closes here)
+    ///
+    /// Expected: turn 1 duration = 5000 ms (t=5s - t=0), not 60000 ms (t=60s - t=0).
+    /// User idle time between turns is excluded from the measured duration.
+    #[tokio::test]
+    async fn test_turn_duration_uses_last_post_tool_use_timestamp_not_next_prompt() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "duration-timing";
+
+        let t0 = Utc::now();
+        let prompt1 = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: t0,
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "fix the auth bug".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        let tool_ev = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-PostToolUse-Read-5000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::PostToolUse,
+            occurred_at: t0 + chrono::Duration::milliseconds(5_000),
+            payload: CoreEventPayload::PostToolUse(PostToolUsePayload {
+                tool_name: "Read".to_string(),
+                tool_use_id: None,
+                file_references: vec![],
+                lines_added: None,
+                lines_removed: None,
+                bash_command: None,
+                succeeded: true,
+                has_errors: false,
+                result_summary: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        // User waited 55 s after Claude finished before typing the next prompt.
+        let prompt2 = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-60000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: t0 + chrono::Duration::milliseconds(60_000),
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "add a test for it".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        let end = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionEnd-65000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: t0 + chrono::Duration::milliseconds(65_000),
+            payload: CoreEventPayload::SessionEnd(SessionEndPayload { total_turns: Some(2) }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        for event in &[prompt1, tool_ev, prompt2, end] {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        // Turn 1 should have been closed when prompt2 arrived.
+        let turn1 = turns.iter().find(|t| t.ordinal == 1).expect("turn 1 should exist");
+        assert_eq!(turn1.status, "completed", "turn 1 should be completed");
+        assert_eq!(turn1.event_count, 1, "turn 1 has 1 tool call");
+
+        let duration = turn1.duration_ms.expect("turn 1 should have a duration");
+        // Duration must be ~5000 ms (last PostToolUse), not ~60000 ms (next UserPromptSubmit).
+        // Use a generous tolerance (±2000 ms) to absorb CI timing noise.
+        assert!(
+            duration >= 3_000 && duration <= 7_000,
+            "turn 1 duration should be ~5000 ms (last PostToolUse), not 60000 ms (next prompt); got {duration} ms"
+        );
+    }
+
+    /// Discussion turns (zero tool-use events) use the next UserPromptSubmit timestamp
+    /// as their end time, since there is no PostToolUse signal to anchor on.
+    ///
+    /// Timeline:
+    ///   t=0ms:     UserPromptSubmit (turn 1 starts — conversational, no tools)
+    ///   t=30000ms: UserPromptSubmit (closes turn 1)
+    ///
+    /// Expected: turn 1 duration ≈ 30 s (the full gap), status = "completed"
+    /// (> 10 s threshold).
+    #[tokio::test]
+    async fn test_discussion_turn_duration_uses_next_prompt_timestamp_when_no_tool_events() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "discussion-turn-duration";
+
+        let t0 = Utc::now();
+        let prompt1 = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-0"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: t0,
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "how should we approach this architecture?".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        // No tool events — purely conversational.
+        let prompt2 = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-UserPromptSubmit-30000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::UserPromptSubmit,
+            occurred_at: t0 + chrono::Duration::milliseconds(30_000),
+            payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                prompt_text: "ok let's go with that".to_string(),
+                token_count: None,
+            }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+        let end = CoreEvent {
+            idempotency_key: format!("claude-code-{key}-SessionEnd-35000"),
+            source: "claude-code".to_string(),
+            session_key: key.to_string(),
+            event_type: CoreEventType::SessionEnd,
+            occurred_at: t0 + chrono::Duration::milliseconds(35_000),
+            payload: CoreEventPayload::SessionEnd(SessionEndPayload { total_turns: Some(2) }),
+            branch: Some("main".to_string()),
+            cwd: "/tmp/test".to_string(),
+        };
+
+        for event in &[prompt1, prompt2, end] {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        let turn1 = turns.iter().find(|t| t.ordinal == 1).expect("turn 1 should exist");
+        assert_eq!(
+            turn1.status, "completed",
+            "discussion turn with 30 s duration should be completed, got '{}'",
+            turn1.status
+        );
+        assert_eq!(turn1.event_count, 0, "discussion turn should have 0 tool events");
+
+        let duration = turn1.duration_ms.expect("discussion turn should have a duration");
+        // Duration should be ~30000 ms (next prompt timestamp), with generous tolerance.
+        assert!(
+            duration >= 25_000 && duration <= 35_000,
+            "discussion turn duration should be ~30000 ms (next prompt timestamp); got {duration} ms"
+        );
     }
 }
