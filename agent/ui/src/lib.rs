@@ -11,7 +11,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
@@ -35,8 +35,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}/turns", get(handlers::list_turns))
         .route("/api/turns/{id}", get(handlers::get_turn))
         .route("/api/turns/{id}/file-references", get(handlers::list_file_references))
+        .route("/api/turns/{id}/classification", post(handlers::set_human_classification))
         .route("/api/stats/overview", get(handlers::stats_overview))
         .route("/api/stats/categories", get(handlers::stats_categories))
+        .route("/api/categories", get(handlers::categories))
         .fallback(serve_asset)
         .with_state(state)
 }
@@ -140,6 +142,26 @@ fn default_period_days() -> i64 {
     7
 }
 
+/// Query parameters for `GET /api/sessions/:id/turns`.
+///
+/// All parameters are optional; omitting them preserves the default behaviour
+/// (all turns for the session, ordered by ordinal ascending).
+#[derive(Debug, Deserialize)]
+pub struct TurnFilterParams {
+    /// Minimum heuristic confidence (inclusive). Turns without a heuristic
+    /// classification are excluded when this is set.
+    pub confidence_min: Option<f64>,
+    /// Maximum heuristic confidence (inclusive). Turns without a heuristic
+    /// classification are excluded when this is set.
+    pub confidence_max: Option<f64>,
+    /// Filter by review status. `true` = has a `method='human'` classification;
+    /// `false` = no human classification; omit = all turns.
+    pub reviewed: Option<bool>,
+    /// Sort order. `"confidence"` = heuristic confidence ASC;
+    /// `"created_at"` = created_at DESC; omit = ordinal ASC (default).
+    pub sort_by: Option<String>,
+}
+
 // ── Response shapes ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
@@ -176,6 +198,7 @@ pub struct TurnResponse {
     pub tool_stats: quarterdeck_core::types::ToolStats,
     pub status: String,
     pub classification: Option<ClassificationResponse>,
+    pub human_classification: Option<ClassificationResponse>,
     pub prompt_text: Option<String>,
     pub bash_commands: Vec<BashCommandResponse>,
 }
@@ -194,6 +217,19 @@ pub struct ClassificationResponse {
     pub runner_up_category_id: Option<String>,
     pub runner_up_confidence: Option<f64>,
     pub evidence: Vec<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HumanClassificationRequest {
+    pub category_id: String,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClassificationPairResponse {
+    pub heuristic: Option<ClassificationResponse>,
+    pub human: Option<ClassificationResponse>,
 }
 
 #[derive(Debug, Serialize)]
@@ -215,10 +251,18 @@ pub struct CategoryStatResponse {
     pub pct: f64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct CategoryResponse {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 pub(crate) mod handlers {
     use super::*;
+    use axum::Json;
     use quarterdeck_core::store::{CategoryStat, StatsOverview};
 
     // ── GET /api/sessions ──────────────────────────────────────────────────────
@@ -313,6 +357,7 @@ pub(crate) mod handlers {
     pub async fn list_turns(
         State(state): State<Arc<AppState>>,
         Path(id): Path<String>,
+        Query(filters): Query<TurnFilterParams>,
     ) -> Result<impl IntoResponse, ApiError> {
         // Verify session exists first.
         let session = state.store.get_session(&id).await?;
@@ -321,7 +366,16 @@ pub(crate) mod handlers {
             return Ok((StatusCode::NOT_FOUND, axum::Json(body)).into_response());
         }
 
-        let turns = state.store.get_turns_for_session(&id).await?;
+        let turns = state
+            .store
+            .get_turns_for_session_filtered(
+                &id,
+                filters.confidence_min,
+                filters.confidence_max,
+                filters.reviewed,
+                filters.sort_by.as_deref(),
+            )
+            .await?;
 
         let mut turn_responses: Vec<TurnResponse> = Vec::with_capacity(turns.len());
         for turn in turns {
@@ -342,6 +396,7 @@ pub(crate) mod handlers {
                 tool_stats: turn.tool_stats,
                 status: turn.status,
                 classification,
+                human_classification: None,
                 prompt_text: None,
                 bash_commands: Vec::new(),
             });
@@ -364,7 +419,13 @@ pub(crate) mod handlers {
 
         let classification = state
             .store
-            .get_classification_for_turn(&turn.id)
+            .get_classification_by_method_for_turn(&turn.id, "heuristic")
+            .await?
+            .map(classification_to_response);
+
+        let human_classification = state
+            .store
+            .get_classification_by_method_for_turn(&turn.id, "human")
             .await?
             .map(classification_to_response);
 
@@ -394,6 +455,7 @@ pub(crate) mod handlers {
             tool_stats: turn.tool_stats,
             status: turn.status,
             classification,
+            human_classification,
             prompt_text,
             bash_commands,
         };
@@ -477,6 +539,25 @@ pub(crate) mod handlers {
         Ok(axum::Json(body))
     }
 
+    // ── GET /api/categories ───────────────────────────────────────────────────
+
+    pub async fn categories(
+        State(state): State<Arc<AppState>>,
+    ) -> Result<impl IntoResponse, ApiError> {
+        let categories = state.store.get_active_categories().await?;
+
+        let cat_responses: Vec<CategoryResponse> = categories
+            .into_iter()
+            .map(|c| CategoryResponse {
+                id: c.id,
+                label: c.label,
+                description: c.description,
+            })
+            .collect();
+
+        Ok(axum::Json(cat_responses))
+    }
+
     // ── Private helpers ───────────────────────────────────────────────────────
 
     fn classification_to_response(
@@ -489,7 +570,61 @@ pub(crate) mod handlers {
             runner_up_category_id: c.runner_up_category_id,
             runner_up_confidence: c.runner_up_confidence,
             evidence: c.evidence,
+            notes: c.notes,
         }
+    }
+
+    // ── POST /api/turns/:id/classification ────────────────────────────────────
+
+    pub async fn set_human_classification(
+        State(state): State<Arc<AppState>>,
+        Path(turn_id): Path<String>,
+        Json(req): Json<HumanClassificationRequest>,
+    ) -> Result<impl IntoResponse, ApiError> {
+        // Verify turn exists.
+        let turn = state.store.get_turn(&turn_id).await?;
+        if turn.is_none() {
+            let body = serde_json::json!({ "error": "turn not found" });
+            return Ok((StatusCode::NOT_FOUND, axum::Json(body)).into_response());
+        }
+
+        // Verify category_id is valid.
+        let valid = state.store.is_valid_category(&req.category_id).await?;
+        if !valid {
+            let body = serde_json::json!({ "error": "unknown category_id" });
+            return Ok((StatusCode::BAD_REQUEST, axum::Json(body)).into_response());
+        }
+
+        // Store human classification with confidence 1.0 (reviewer is certain).
+        state
+            .store
+            .upsert_classification(
+                &turn_id,
+                &req.category_id,
+                1.0,
+                "human",
+                None,
+                None,
+                &[],
+                req.notes.as_deref(),
+            )
+            .await?;
+
+        // Return both heuristic and human classifications.
+        let heuristic = state
+            .store
+            .get_classification_by_method_for_turn(&turn_id, "heuristic")
+            .await?
+            .map(classification_to_response);
+
+        let human = state
+            .store
+            .get_classification_by_method_for_turn(&turn_id, "human")
+            .await?
+            .map(classification_to_response);
+
+        let pair = ClassificationPairResponse { heuristic, human };
+        Ok(axum::Json(serde_json::json!({ "classification": pair })).into_response())
     }
 }
 
@@ -681,6 +816,105 @@ mod tests {
         assert_eq!(turns[1]["ordinal"].as_i64().unwrap(), 2);
     }
 
+    // ── GET /api/sessions/:id/turns — filter params ───────────────────────────
+
+    async fn make_session_with_classified_turns_for_ui(store: &Store) -> (String, String) {
+        let session_id = store
+            .upsert_session(
+                "sess-filter-ui", "claude-code",
+                Some(chrono::Utc::now()), None, None, None,
+                0, 3, 0, 0, &ToolStats::default(),
+            )
+            .await
+            .expect("session");
+        let t1 = store
+            .upsert_turn(&session_id, 1, chrono::Utc::now(), None, None, 1, &ToolStats::default(), None, None)
+            .await.expect("t1");
+        let t2 = store
+            .upsert_turn(&session_id, 2, chrono::Utc::now(), None, None, 1, &ToolStats::default(), None, None)
+            .await.expect("t2");
+        let t3 = store
+            .upsert_turn(&session_id, 3, chrono::Utc::now(), None, None, 1, &ToolStats::default(), None, None)
+            .await.expect("t3");
+        store.upsert_classification(&t1, "generation", 0.90, "heuristic", None, None, &[], None).await.expect("c t1");
+        store.upsert_classification(&t2, "unclassified", 0.50, "heuristic", None, None, &[], None).await.expect("c t2");
+        store.upsert_classification(&t3, "iteration", 0.75, "heuristic", None, None, &[], None).await.expect("c t3 h");
+        store.upsert_classification(&t3, "iteration", 1.0, "human", None, None, &[], None).await.expect("c t3 human");
+        (session_id, t3)
+    }
+
+    #[tokio::test]
+    async fn test_list_turns_confidence_min_filters_low_confidence_turns() {
+        let store = make_store().await;
+        let (session_id, _) = make_session_with_classified_turns_for_ui(&store).await;
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+        let response = server.get(&format!("/api/sessions/{session_id}/turns?confidence_min=0.6")).await;
+        response.assert_status_ok();
+        let turns = response.json::<serde_json::Value>()["turns"].as_array().unwrap().clone();
+        assert_eq!(turns.len(), 2, "confidence_min=0.6 should exclude the 0.50 turn");
+        for t in &turns {
+            assert_ne!(t["ordinal"].as_i64().unwrap(), 2, "ordinal 2 (0.50) must be excluded");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_turns_confidence_max_filters_high_confidence_turns() {
+        let store = make_store().await;
+        let (session_id, _) = make_session_with_classified_turns_for_ui(&store).await;
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+        let response = server.get(&format!("/api/sessions/{session_id}/turns?confidence_max=0.80")).await;
+        response.assert_status_ok();
+        let turns = response.json::<serde_json::Value>()["turns"].as_array().unwrap().clone();
+        assert_eq!(turns.len(), 2, "confidence_max=0.80 should exclude the 0.90 turn");
+        for t in &turns {
+            assert_ne!(t["ordinal"].as_i64().unwrap(), 1, "ordinal 1 (0.90) must be excluded");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_turns_reviewed_true_returns_only_human_classified() {
+        let store = make_store().await;
+        let (session_id, t3_id) = make_session_with_classified_turns_for_ui(&store).await;
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+        let response = server.get(&format!("/api/sessions/{session_id}/turns?reviewed=true")).await;
+        response.assert_status_ok();
+        let turns = response.json::<serde_json::Value>()["turns"].as_array().unwrap().clone();
+        assert_eq!(turns.len(), 1, "reviewed=true should return only the 1 reviewed turn");
+        assert_eq!(turns[0]["id"].as_str().unwrap(), t3_id);
+    }
+
+    #[tokio::test]
+    async fn test_list_turns_reviewed_false_returns_unreviewed_turns() {
+        let store = make_store().await;
+        let (session_id, _) = make_session_with_classified_turns_for_ui(&store).await;
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+        let response = server.get(&format!("/api/sessions/{session_id}/turns?reviewed=false")).await;
+        response.assert_status_ok();
+        let turns = response.json::<serde_json::Value>()["turns"].as_array().unwrap().clone();
+        assert_eq!(turns.len(), 2, "reviewed=false should exclude the reviewed turn");
+        for t in &turns {
+            assert_ne!(t["ordinal"].as_i64().unwrap(), 3, "ordinal 3 (reviewed) must be excluded");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_turns_sort_by_confidence_orders_ascending() {
+        let store = make_store().await;
+        let (session_id, _) = make_session_with_classified_turns_for_ui(&store).await;
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+        let response = server.get(&format!("/api/sessions/{session_id}/turns?sort_by=confidence")).await;
+        response.assert_status_ok();
+        let turns = response.json::<serde_json::Value>()["turns"].as_array().unwrap().clone();
+        let ordinals: Vec<i64> = turns.iter().map(|t| t["ordinal"].as_i64().unwrap()).collect();
+        // Ascending confidence: t2(0.50), t3(0.75), t1(0.90)
+        assert_eq!(ordinals, vec![2, 3, 1], "turns must be sorted by confidence ASC");
+    }
+
     // ── GET /api/stats/overview ────────────────────────────────────────────────
 
     #[tokio::test]
@@ -728,6 +962,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                None,
             )
             .await
             .expect("classify");
@@ -744,6 +979,60 @@ mod tests {
         assert_eq!(json["classified_count"].as_i64().unwrap(), 1);
         assert_eq!(json["unclassified_count"].as_i64().unwrap(), 0);
         assert_eq!(json["total_active_seconds"].as_i64().unwrap(), 300);
+    }
+
+    // ── GET /api/categories ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_get_categories_returns_all_active_categories() {
+        let server = make_test_server().await;
+
+        let response = server.get("/api/categories").await;
+
+        response.assert_status_ok();
+        let json = response.json::<serde_json::Value>();
+        let categories = json.as_array().expect("response is a JSON array");
+        assert_eq!(
+            categories.len(),
+            11,
+            "should return all 11 active categories"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_categories_ordered_alphabetically_by_label() {
+        let server = make_test_server().await;
+
+        let response = server.get("/api/categories").await;
+
+        response.assert_status_ok();
+        let json = response.json::<serde_json::Value>();
+        let categories = json.as_array().expect("response is a JSON array");
+        let labels: Vec<&str> = categories
+            .iter()
+            .map(|c| c["label"].as_str().expect("label is a string"))
+            .collect();
+        let mut sorted = labels.clone();
+        sorted.sort_unstable();
+        assert_eq!(labels, sorted, "categories must be in alphabetical order by label");
+    }
+
+    #[tokio::test]
+    async fn test_get_categories_response_has_id_label_description_fields() {
+        let server = make_test_server().await;
+
+        let response = server.get("/api/categories").await;
+
+        response.assert_status_ok();
+        let json = response.json::<serde_json::Value>();
+        let categories = json.as_array().expect("response is a JSON array");
+        let first = &categories[0];
+        assert!(first.get("id").is_some(), "each category must have an id field");
+        assert!(first.get("label").is_some(), "each category must have a label field");
+        assert!(
+            first.get("description").is_some(),
+            "each category must have a description field"
+        );
     }
 
     // ── Pagination ─────────────────────────────────────────────────────────────
@@ -803,6 +1092,208 @@ mod tests {
             j3["sessions"].as_array().unwrap().len(),
             1,
             "offset=4 with 5 total should return 1"
+        );
+    }
+
+    // ── POST /api/turns/:id/classification ─────────────────────────────────
+
+    async fn make_session_with_turn(store: &Store) -> (String, String) {
+        let session_id = store
+            .upsert_session(
+                "sess-human-class",
+                "claude-code",
+                Some(chrono::Utc::now()),
+                None,
+                None,
+                None,
+                0,
+                1,
+                0,
+                0,
+                &ToolStats::default(),
+            )
+            .await
+            .expect("session");
+
+        let turn_id = store
+            .upsert_turn(
+                &session_id, 1, chrono::Utc::now(), None, None, 3,
+                &ToolStats::default(), None, None,
+            )
+            .await
+            .expect("turn");
+
+        // Seed a heuristic classification.
+        store
+            .upsert_classification(&turn_id, "generation", 0.80, "heuristic", None, None, &[], None)
+            .await
+            .expect("heuristic classification");
+
+        (session_id, turn_id)
+    }
+
+    #[tokio::test]
+    async fn test_post_human_classification_stores_human_method_row() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server
+            .post(&format!("/api/turns/{turn_id}/classification"))
+            .json(&serde_json::json!({ "category_id": "iteration" }))
+            .await;
+
+        response.assert_status_ok();
+        let json = response.json::<serde_json::Value>();
+        let human = &json["classification"]["human"];
+        assert_eq!(human["method"].as_str().unwrap(), "human");
+        assert_eq!(human["category_id"].as_str().unwrap(), "iteration");
+        assert!((human["confidence"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn test_post_human_classification_with_notes_persists_and_returns_notes() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server
+            .post(&format!("/api/turns/{turn_id}/classification"))
+            .json(&serde_json::json!({
+                "category_id": "debugging",
+                "notes": "Reviewer confirmed: this is a debugging turn"
+            }))
+            .await;
+
+        response.assert_status_ok();
+        let json = response.json::<serde_json::Value>();
+        let human = &json["classification"]["human"];
+        assert_eq!(
+            human["notes"].as_str().unwrap(),
+            "Reviewer confirmed: this is a debugging turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_human_classification_does_not_modify_heuristic_classification() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        // Submit human classification.
+        server
+            .post(&format!("/api/turns/{turn_id}/classification"))
+            .json(&serde_json::json!({ "category_id": "debugging" }))
+            .await
+            .assert_status_ok();
+
+        // Fetch the pair via GET turn detail.
+        let get_response = server.get(&format!("/api/turns/{turn_id}")).await;
+        get_response.assert_status_ok();
+        let json = get_response.json::<serde_json::Value>();
+
+        let heuristic = &json["turn"]["classification"];
+        assert_eq!(
+            heuristic["category_id"].as_str().unwrap(),
+            "generation",
+            "heuristic classification must not be modified"
+        );
+        assert_eq!(
+            heuristic["method"].as_str().unwrap(),
+            "heuristic"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_human_classification_with_invalid_category_id_returns_400() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server
+            .post(&format!("/api/turns/{turn_id}/classification"))
+            .json(&serde_json::json!({ "category_id": "nonexistent_category_xyz" }))
+            .await;
+
+        response.assert_status(StatusCode::BAD_REQUEST);
+        let json = response.json::<serde_json::Value>();
+        assert!(json["error"].as_str().unwrap().contains("category_id"));
+    }
+
+    #[tokio::test]
+    async fn test_post_human_classification_with_unknown_turn_id_returns_404() {
+        let server = make_test_server().await;
+
+        let response = server
+            .post("/api/turns/00000000-0000-0000-0000-000000000000/classification")
+            .json(&serde_json::json!({ "category_id": "iteration" }))
+            .await;
+
+        response.assert_status(StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_get_turn_detail_includes_human_classification_when_present() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        // Add a human classification directly.
+        store
+            .upsert_classification(
+                &turn_id,
+                "debugging",
+                1.0,
+                "human",
+                None,
+                None,
+                &[],
+                Some("Confirmed by reviewer"),
+            )
+            .await
+            .expect("human classification");
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server.get(&format!("/api/turns/{turn_id}")).await;
+        response.assert_status_ok();
+
+        let json = response.json::<serde_json::Value>();
+        let turn = &json["turn"];
+
+        // Heuristic classification should still be present.
+        assert_eq!(turn["classification"]["category_id"].as_str().unwrap(), "generation");
+
+        // Human classification should be included.
+        let human = &turn["human_classification"];
+        assert_eq!(human["category_id"].as_str().unwrap(), "debugging");
+        assert_eq!(human["method"].as_str().unwrap(), "human");
+        assert_eq!(human["notes"].as_str().unwrap(), "Confirmed by reviewer");
+    }
+
+    #[tokio::test]
+    async fn test_get_turn_detail_human_classification_is_null_when_not_present() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server.get(&format!("/api/turns/{turn_id}")).await;
+        response.assert_status_ok();
+
+        let json = response.json::<serde_json::Value>();
+        assert!(
+            json["turn"]["human_classification"].is_null(),
+            "human_classification should be null when not reviewed"
         );
     }
 }

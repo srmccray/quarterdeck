@@ -70,6 +70,7 @@ pub async fn run(data_dir: &Path, reclassify: bool, dry_run: bool, json: bool) -
                     result.runner_up_category.as_deref(),
                     result.runner_up_confidence.map(|c| c as f64),
                     &evidence_vec,
+                    None,
                 )
                 .await?;
         }
