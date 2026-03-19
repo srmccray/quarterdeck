@@ -252,6 +252,18 @@ pub struct Classification {
     pub created_at: DateTime<Utc>,
 }
 
+/// A stored bash command record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BashCommand {
+    pub id: String,
+    pub turn_id: String,
+    pub session_id: String,
+    pub event_id: String,
+    pub command: String,
+    pub succeeded: bool,
+    pub created_at: DateTime<Utc>,
+}
+
 /// A file reference row for batch insertion.
 #[derive(Debug, Clone)]
 pub struct FileReferenceRow {

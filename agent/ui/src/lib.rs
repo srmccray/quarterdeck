@@ -177,6 +177,13 @@ pub struct TurnResponse {
     pub status: String,
     pub classification: Option<ClassificationResponse>,
     pub prompt_text: Option<String>,
+    pub bash_commands: Vec<BashCommandResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BashCommandResponse {
+    pub command: String,
+    pub succeeded: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -336,6 +343,7 @@ pub(crate) mod handlers {
                 status: turn.status,
                 classification,
                 prompt_text: None,
+                bash_commands: Vec::new(),
             });
         }
 
@@ -367,6 +375,14 @@ pub(crate) mod handlers {
             .ok()
             .flatten();
 
+        let bash_commands = state
+            .store
+            .get_bash_commands_for_turn(&turn.id)
+            .await?
+            .into_iter()
+            .map(|c| BashCommandResponse { command: c.command, succeeded: c.succeeded })
+            .collect();
+
         let response = TurnResponse {
             id: turn.id,
             session_id: turn.session_id,
@@ -379,6 +395,7 @@ pub(crate) mod handlers {
             status: turn.status,
             classification,
             prompt_text,
+            bash_commands,
         };
 
         Ok(axum::Json(serde_json::json!({ "turn": response })).into_response())

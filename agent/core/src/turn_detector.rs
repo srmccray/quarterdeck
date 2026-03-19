@@ -393,6 +393,22 @@ impl TurnAccumulator {
             open.file_refs.clear();
         }
 
+        // Store bash command details for Bash tool invocations.
+        if payload.tool_name == "Bash" {
+            if let Some(cmd) = &payload.bash_command {
+                self.store
+                    .insert_bash_command(
+                        &turn_id,
+                        &session_id,
+                        &event_id,
+                        cmd,
+                        payload.succeeded,
+                    )
+                    .await
+                    .context("inserting bash command")?;
+            }
+        }
+
         Ok(Some(TurnUpdate::TurnUpdated { turn_id }))
     }
 

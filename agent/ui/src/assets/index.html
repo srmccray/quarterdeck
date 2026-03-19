@@ -449,6 +449,7 @@ async function loadTurnDetail(turnId) {
     ]);
     state.selectedTurn = turnData.turn;
     state.fileRefs = refsData.file_references;
+    state.bashCommands = turnData.turn.bash_commands || [];
     navigate('turn-detail');
   } catch (err) {
     showError(app, err.message);
@@ -461,6 +462,7 @@ function renderTurnDetail(app) {
   const turn = state.selectedTurn;
   const session = state.selectedSession;
   const refs = state.fileRefs || [];
+  const cmds = state.bashCommands || [];
   const ts = turn.tool_stats || {};
   const cls = turn.classification;
 
@@ -511,6 +513,17 @@ function renderTurnDetail(app) {
       </tr>`).join('')}</tbody>
     </table>` : '<p style="font-size:13px;color:#888">No file references recorded.</p>';
 
+  // Bash commands table
+  const cmdsHTML = cmds.length ? `
+    <table class="file-refs">
+      <thead><tr><th>#</th><th>Command</th><th>Status</th></tr></thead>
+      <tbody>${cmds.map((c, i) => `<tr>
+        <td>${i + 1}</td>
+        <td><code style="font-family:monospace;font-size:12px;word-break:break-all">${escHtml(c.command)}</code></td>
+        <td style="font-size:16px;text-align:center">${c.succeeded ? '&#x2705;' : '&#x274C;'}</td>
+      </tr>`).join('')}</tbody>
+    </table>` : '<p style="font-size:13px;color:#888">No bash commands recorded.</p>';
+
   const started = turn.started_at ? new Date(turn.started_at).toLocaleString() : '—';
   const dur = turn.duration_ms != null ? `${(turn.duration_ms / 1000).toFixed(1)}s` : '—';
 
@@ -548,6 +561,11 @@ function renderTurnDetail(app) {
       <div class="detail-section">
         <h3>File References (${refs.length})</h3>
         ${refsHTML}
+      </div>
+
+      <div class="detail-section">
+        <h3>BASH COMMANDS (${cmds.length})</h3>
+        ${cmdsHTML}
       </div>
     </div>`;
 

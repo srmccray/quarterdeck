@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO bash_commands (id, turn_id, session_id, event_id, command, succeeded)\n            VALUES (?, ?, ?, ?, ?, ?)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "f114d7c98f6ea4807690acc7484b9567fbd0bd5ff634364a32b1f0d9ba7a1df3"
+}

@@ -6,7 +6,7 @@ use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
 use uuid::Uuid;
 
 use crate::types::{
-    Classification, CoreEvent, FileReferenceRow, Session, ToolStats, Turn,
+    BashCommand, Classification, CoreEvent, FileReferenceRow, Session, ToolStats, Turn,
 };
 
 /// SQLite-backed persistent store for all agent data.
@@ -711,6 +711,73 @@ impl Store {
         .context("fetching raw prompt for turn")?;
 
         Ok(row)
+    }
+
+    // ── Bash commands ─────────────────────────────────────────────────────────
+
+    /// Store a bash command captured from a PostToolUse event.
+    pub async fn insert_bash_command(
+        &self,
+        turn_id: &str,
+        session_id: &str,
+        event_id: &str,
+        command: &str,
+        succeeded: bool,
+    ) -> Result<()> {
+        let id = Uuid::now_v7().to_string();
+        let succeeded_int: i64 = if succeeded { 1 } else { 0 };
+
+        sqlx::query!(
+            r#"
+            INSERT INTO bash_commands (id, turn_id, session_id, event_id, command, succeeded)
+            VALUES (?, ?, ?, ?, ?, ?)
+            "#,
+            id,
+            turn_id,
+            session_id,
+            event_id,
+            command,
+            succeeded_int,
+        )
+        .execute(&self.pool)
+        .await
+        .context("inserting bash command")?;
+
+        Ok(())
+    }
+
+    /// Fetch all bash commands for a turn ordered by creation time.
+    pub async fn get_bash_commands_for_turn(&self, turn_id: &str) -> Result<Vec<BashCommand>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, turn_id, session_id, event_id, command, succeeded, created_at
+            FROM bash_commands
+            WHERE turn_id = ?
+            ORDER BY created_at ASC
+            "#,
+            turn_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("fetching bash commands for turn")?;
+
+        rows.into_iter()
+            .map(|r| {
+                let created_at = r
+                    .created_at
+                    .parse::<DateTime<Utc>>()
+                    .context("parsing bash_commands.created_at")?;
+                Ok(BashCommand {
+                    id: r.id.expect("bash_commands.id is NOT NULL"),
+                    turn_id: r.turn_id,
+                    session_id: r.session_id,
+                    event_id: r.event_id,
+                    command: r.command,
+                    succeeded: r.succeeded != 0,
+                    created_at,
+                })
+            })
+            .collect()
     }
 
     // ── Agent state ───────────────────────────────────────────────────────────
