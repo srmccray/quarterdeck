@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT id, turn_id, category_id, confidence, method,\n                   runner_up_category_id, runner_up_confidence,\n                   evidence, created_at\n            FROM classifications\n            WHERE turn_id = ?\n            ORDER BY created_at DESC\n            LIMIT 1\n            ",
+  "query": "\n            SELECT id, turn_id, category_id, confidence, method,\n                   runner_up_category_id, runner_up_confidence,\n                   evidence, notes, created_at\n            FROM classifications\n            WHERE turn_id = ?\n            ORDER BY created_at DESC\n            LIMIT 1\n            ",
   "describe": {
     "columns": [
       {
@@ -44,8 +44,13 @@
         "type_info": "Text"
       },
       {
-        "name": "created_at",
+        "name": "notes",
         "ordinal": 8,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at",
+        "ordinal": 9,
         "type_info": "Text"
       }
     ],
@@ -61,8 +66,9 @@
       true,
       true,
       true,
+      true,
       false
     ]
   },
-  "hash": "7427acc260780406dd67127cb01bd7d54ba31849f75732ba97464a15a2ad8453"
+  "hash": "0cb4e7935c4df2bbc01ea11cec70d9c12982439fc41dd52bd1f0134cddbbbd7e"
 }

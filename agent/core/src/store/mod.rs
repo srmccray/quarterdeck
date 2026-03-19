@@ -42,6 +42,14 @@ pub struct CategoryStat {
     pub pct: f64,
 }
 
+/// A single active category row returned by [`Store::get_active_categories`].
+#[derive(sqlx::FromRow)]
+pub struct CategoryRow {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
 impl Store {
     /// Open (or create) a file-backed SQLite database and run all embedded
     /// migrations.
@@ -512,8 +520,11 @@ impl Store {
 
         if sort_by == Some("confidence") {
             q.push_str(" ORDER BY heur.confidence ASC");
-        } else {
+        } else if sort_by == Some("created_at") {
             q.push_str(" ORDER BY t.created_at DESC");
+        } else {
+            // Default: match get_turns_for_session's ordering (ordinal ASC).
+            q.push_str(" ORDER BY t.ordinal ASC");
         }
 
         let mut qb = sqlx::query(&q).bind(session_id);
@@ -563,6 +574,7 @@ impl Store {
         runner_up_category_id: Option<&str>,
         runner_up_confidence: Option<f64>,
         evidence: &[String],
+        notes: Option<&str>,
     ) -> Result<()> {
         let id = Uuid::now_v7().to_string();
         let evidence_json =
@@ -572,14 +584,15 @@ impl Store {
             r#"
             INSERT INTO classifications
                 (id, turn_id, category_id, confidence, method,
-                 runner_up_category_id, runner_up_confidence, evidence)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 runner_up_category_id, runner_up_confidence, evidence, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(turn_id, method) DO UPDATE SET
                 category_id           = excluded.category_id,
                 confidence            = excluded.confidence,
                 runner_up_category_id = excluded.runner_up_category_id,
                 runner_up_confidence  = excluded.runner_up_confidence,
-                evidence              = excluded.evidence
+                evidence              = excluded.evidence,
+                notes                 = excluded.notes
             "#,
             id,
             turn_id,
@@ -589,6 +602,7 @@ impl Store {
             runner_up_category_id,
             runner_up_confidence,
             evidence_json,
+            notes,
         )
         .execute(&self.pool)
         .await
@@ -606,7 +620,7 @@ impl Store {
             r#"
             SELECT id, turn_id, category_id, confidence, method,
                    runner_up_category_id, runner_up_confidence,
-                   evidence, created_at
+                   evidence, notes, created_at
             FROM classifications
             WHERE turn_id = ?
             ORDER BY created_at DESC
@@ -628,10 +642,66 @@ impl Store {
                 r.runner_up_category_id,
                 r.runner_up_confidence,
                 r.evidence,
+                r.notes,
                 r.created_at,
             )
         })
         .transpose()
+    }
+
+    /// Fetch a single classification for a turn filtered by method.
+    ///
+    /// Returns `None` if no classification with the given method exists for
+    /// the turn.
+    pub async fn get_classification_by_method_for_turn(
+        &self,
+        turn_id: &str,
+        method: &str,
+    ) -> Result<Option<Classification>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT id, turn_id, category_id, confidence, method,
+                   runner_up_category_id, runner_up_confidence,
+                   evidence, notes, created_at
+            FROM classifications
+            WHERE turn_id = ? AND method = ?
+            LIMIT 1
+            "#,
+            turn_id,
+            method,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .context("fetching classification by method for turn")?;
+
+        row.map(|r| {
+            build_classification(
+                r.id,
+                r.turn_id,
+                r.category_id,
+                r.confidence,
+                r.method,
+                r.runner_up_category_id,
+                r.runner_up_confidence,
+                r.evidence,
+                r.notes,
+                r.created_at,
+            )
+        })
+        .transpose()
+    }
+
+    /// Return true if the given category_id exists in the classification_categories table.
+    pub async fn is_valid_category(&self, category_id: &str) -> Result<bool> {
+        let count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM classification_categories WHERE id = ?",
+            category_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("checking category validity")?;
+
+        Ok(count > 0)
     }
 
     // ── File references ───────────────────────────────────────────────────────
@@ -998,6 +1068,27 @@ impl Store {
         Ok(rows.into_iter().collect())
     }
 
+    // ── Categories ────────────────────────────────────────────────────────────
+
+    /// Return all active classification categories ordered alphabetically by label.
+    ///
+    /// Used by the `/api/categories` endpoint to populate classification dropdowns.
+    pub async fn get_active_categories(&self) -> Result<Vec<CategoryRow>> {
+        let rows = sqlx::query_as::<_, CategoryRow>(
+            r#"
+            SELECT id, label, description
+            FROM classification_categories
+            WHERE active = TRUE
+            ORDER BY label ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("fetching active categories")?;
+
+        Ok(rows)
+    }
+
     // ── Stats overview ────────────────────────────────────────────────────────
 
     /// Return aggregate counts and totals used by the `/api/stats/overview`
@@ -1322,6 +1413,7 @@ fn build_classification(
     runner_up_category_id: Option<String>,
     runner_up_confidence: Option<f64>,
     evidence: Option<String>,
+    notes: Option<String>,
     created_at: String,
 ) -> Result<Classification> {
     let evidence_vec: Vec<String> = evidence
@@ -1338,6 +1430,7 @@ fn build_classification(
         runner_up_category_id,
         runner_up_confidence,
         evidence: evidence_vec,
+        notes,
         created_at: parse_dt(&created_at)?,
     })
 }
@@ -1604,6 +1697,7 @@ mod tests {
                 Some("exploration"),
                 Some(0.41),
                 &evidence,
+                None,
             )
             .await
             .expect("upsert classification");
@@ -1657,6 +1751,7 @@ mod tests {
                 Some("context_loading"),
                 Some(0.40),
                 &["Below confidence threshold (0.45 < 0.60) — unclassified".to_string()],
+                None,
             )
             .await
             .expect("upsert");
@@ -1698,7 +1793,7 @@ mod tests {
             .expect("turn");
 
         store
-            .upsert_classification(&turn_id, "generation", 0.70, "heuristic", None, None, &[])
+            .upsert_classification(&turn_id, "generation", 0.70, "heuristic", None, None, &[], None)
             .await
             .expect("first");
 
@@ -1711,6 +1806,7 @@ mod tests {
                 None,
                 None,
                 &["Edit calls detected".to_string()],
+                None,
             )
             .await
             .expect("replacement");
@@ -1782,7 +1878,7 @@ mod tests {
         assert_eq!(stats.unclassified_turns, 1, "one unclassified turn");
 
         store
-            .upsert_classification(&turn_id, "generation", 0.75, "heuristic", None, None, &[])
+            .upsert_classification(&turn_id, "generation", 0.75, "heuristic", None, None, &[], None)
             .await
             .expect("classify");
 
@@ -1831,6 +1927,46 @@ mod tests {
         ];
 
         assert_eq!(ids, expected, "category slugs must use underscores");
+    }
+
+    #[tokio::test]
+    async fn test_get_active_categories_returns_all_seeded_categories() {
+        let store = make_store().await;
+
+        let categories = store.get_active_categories().await.expect("get active categories");
+
+        assert_eq!(
+            categories.len(),
+            11,
+            "should return all 11 active categories seeded by migrations"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_active_categories_ordered_alphabetically_by_label() {
+        let store = make_store().await;
+
+        let categories = store.get_active_categories().await.expect("get active categories");
+
+        let labels: Vec<&str> = categories.iter().map(|c| c.label.as_str()).collect();
+        let mut sorted = labels.clone();
+        sorted.sort_unstable();
+
+        assert_eq!(
+            labels, sorted,
+            "categories must be ordered alphabetically by label"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_active_categories_includes_discussion_and_planning() {
+        let store = make_store().await;
+
+        let categories = store.get_active_categories().await.expect("get active categories");
+
+        let ids: Vec<&str> = categories.iter().map(|c| c.id.as_str()).collect();
+        assert!(ids.contains(&"discussion"), "discussion category must be present");
+        assert!(ids.contains(&"planning"), "planning category must be present");
     }
 
     #[tokio::test]

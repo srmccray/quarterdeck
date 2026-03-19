@@ -1,0 +1,1016 @@
+[global]
+confidence_threshold = 0.6
+signal_strength_winner_weight = 0.8
+signal_strength_gap_weight = 0.2
+discussion_confidence = 0.7
+doc_scale_floor_score_threshold = 0.45
+doc_scale_floor_min_events = 5
+
+[[global.scale_factors]]
+min_events = 0
+max_events = 0
+factor = 0.0
+
+[[global.scale_factors]]
+min_events = 1
+max_events = 1
+factor = 0.4
+
+[[global.scale_factors]]
+min_events = 2
+max_events = 2
+factor = 0.55
+
+[[global.scale_factors]]
+min_events = 3
+max_events = 3
+factor = 0.65
+
+[[global.scale_factors]]
+min_events = 4
+max_events = 4
+factor = 0.75
+
+[[global.scale_factors]]
+min_events = 5
+max_events = 7
+factor = 0.85
+
+[[global.scale_factors]]
+min_events = 8
+max_events = 12
+factor = 0.92
+
+[[global.scale_factors]]
+min_events = 13
+factor = 1.0
+
+[[categories.documentation.rules]]
+weight = 0.0
+description = "Graduated bonus based on the fraction of writes going to doc files (all=0.65, majority=0.50, minority=0.30)"
+
+[categories.documentation.rules.condition]
+type = "doc_write_ratio_tier"
+weight_all = 0.65
+weight_majority = 0.5
+weight_minority = 0.3
+
+[[categories.documentation.rules]]
+weight = 0.3
+description = "Writing docs with any write activity is a strong confirmation"
+
+[categories.documentation.rules.condition]
+type = "compound_all"
+
+[[categories.documentation.rules.condition.all]]
+type = "bool_field"
+field = "has_doc_writes"
+expected = true
+
+[[categories.documentation.rules.condition.all]]
+type = "threshold"
+field = "write_ratio"
+op = "gt"
+value = 0.0
+
+[[categories.documentation.rules]]
+weight = 0.2
+description = "Documentation files read alongside writes: editing existing docs"
+
+[categories.documentation.rules.condition]
+type = "bool_field"
+field = "has_doc_reads"
+expected = true
+
+[[categories.documentation.rules]]
+weight = 0.1
+description = "Low bash ratio: focused on writing, not running commands"
+
+[categories.documentation.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "lt"
+value = 0.1
+
+[[categories.documentation.rules]]
+weight = 0.15
+description = "Moderate-to-high write ratio confirms active writing activity"
+
+[categories.documentation.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "gt"
+value = 0.4
+
+[[categories.documentation.rules]]
+weight = -0.2
+description = "Test commands are inconsistent with documentation work"
+
+[categories.documentation.rules.condition]
+type = "bool_field"
+field = "has_test_commands"
+expected = true
+
+[[categories.documentation.rules]]
+weight = -0.2
+description = "Build commands are inconsistent with documentation work"
+
+[categories.documentation.rules.condition]
+type = "bool_field"
+field = "has_build_commands"
+expected = true
+
+[[categories.testing.rules]]
+weight = 0.35
+description = "Test commands run: primary testing signal"
+
+[categories.testing.rules.condition]
+type = "bool_field"
+field = "has_test_commands"
+expected = true
+
+[[categories.testing.rules]]
+weight = 0.3
+description = "Test files referenced: writing or reading test code"
+
+[categories.testing.rules.condition]
+type = "bool_field"
+field = "has_test_file_refs"
+expected = true
+
+[[categories.testing.rules]]
+weight = 0.15
+description = "High bash ratio: running test commands repeatedly"
+
+[categories.testing.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "gt"
+value = 0.3
+
+[[categories.testing.rules]]
+weight = 0.1
+description = "Build commands alongside test commands: building before testing"
+
+[categories.testing.rules.condition]
+type = "bool_field"
+field = "has_build_commands"
+expected = true
+
+[[categories.testing.rules]]
+weight = -0.15
+description = "Pure test runs without writes are more likely debugging"
+
+[categories.testing.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "lt"
+value = 0.1
+
+[[categories.planning.rules]]
+weight = 0.7
+description = "Task management bash commands are a very strong planning signal; scored high (0.70) to beat exploration's bash_ratio bonuses"
+
+[categories.planning.rules.condition]
+type = "bool_field"
+field = "has_task_management_commands"
+expected = true
+
+[[categories.planning.rules]]
+weight = 0.15
+description = "High bash ratio: planning sessions are bash-heavy"
+
+[categories.planning.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "gt"
+value = 0.5
+
+[[categories.planning.rules]]
+weight = 0.1
+description = "Zero writes: pure command-running session"
+
+[categories.planning.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "eq"
+value = 0.0
+
+[[categories.planning.rules]]
+weight = -0.3
+description = "Test commands disqualify planning"
+
+[categories.planning.rules.condition]
+type = "bool_field"
+field = "has_test_commands"
+expected = true
+
+[[categories.planning.rules]]
+weight = -0.3
+description = "Build commands disqualify planning"
+
+[categories.planning.rules.condition]
+type = "bool_field"
+field = "has_build_commands"
+expected = true
+
+[[categories.planning.rules]]
+weight = -0.25
+description = "Write activity is inconsistent with planning"
+
+[categories.planning.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "gt"
+value = 0.2
+
+[[categories.planning.rules]]
+weight = -0.2
+description = "Errors signal code execution, not planning"
+
+[categories.planning.rules.condition]
+type = "bool_field"
+field = "has_errors"
+expected = true
+
+[[categories.planning.rules]]
+weight = -0.15
+description = "High read ratio: reading code, not planning"
+
+[categories.planning.rules.condition]
+type = "threshold"
+field = "read_ratio"
+op = "gt"
+value = 0.5
+
+[[categories.generation.rules]]
+weight = 0.4
+description = "High write ratio: majority of file actions were writes"
+
+[categories.generation.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "gt"
+value = 0.6
+
+[[categories.generation.rules]]
+weight = 0.2
+description = "More than 50 lines changed indicates substantive code generation"
+
+[categories.generation.rules.condition]
+type = "threshold"
+field = "total_lines_changed"
+op = "gt"
+value = 50.0
+
+[[categories.generation.rules]]
+weight = 0.15
+description = "Low bash usage: focused on writing, not running commands"
+
+[categories.generation.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "lt"
+value = 0.1
+
+[[categories.generation.rules]]
+weight = 0.1
+description = "More than 2 tool calls indicates a substantive session"
+
+[categories.generation.rules.condition]
+type = "threshold"
+field = "total_tool_calls"
+op = "gt"
+value = 2.0
+
+[[categories.generation.rules]]
+weight = 0.2
+description = "Write tool used: direct file creation or overwrite"
+
+[categories.generation.rules.condition]
+type = "tool_present"
+tool = "Write"
+
+[[categories.generation.rules]]
+weight = 0.1
+description = "Test files referenced: generating code alongside tests"
+
+[categories.generation.rules.condition]
+type = "bool_field"
+field = "has_test_file_refs"
+expected = true
+
+[[categories.generation.rules]]
+weight = -0.15
+description = "Test commands suggest iteration/debugging rather than pure generation"
+
+[categories.generation.rules.condition]
+type = "bool_field"
+field = "has_test_commands"
+expected = true
+
+[[categories.generation.rules]]
+weight = -0.1
+description = "Build commands suggest iteration rather than pure generation"
+
+[categories.generation.rules.condition]
+type = "bool_field"
+field = "has_build_commands"
+expected = true
+
+[[categories.generation.rules]]
+weight = -0.2
+description = "Very high read ratio is inconsistent with generation"
+
+[categories.generation.rules.condition]
+type = "threshold"
+field = "read_ratio"
+op = "gt"
+value = 0.8
+
+[[categories.generation.rules]]
+weight = -0.15
+description = "Errors detected: suggests debugging, not clean generation"
+
+[categories.generation.rules.condition]
+type = "bool_field"
+field = "has_errors"
+expected = true
+
+[[categories.generation.rules]]
+weight = -0.1
+description = "High doc_write_ratio signals documentation work, not code generation"
+
+[categories.generation.rules.condition]
+type = "threshold"
+field = "doc_write_ratio"
+op = "gt"
+value = 0.8
+
+[[categories.code_review.rules]]
+weight = 0.3
+description = "Very low write ratio: reading without modifying"
+
+[categories.code_review.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "lt"
+value = 0.1
+
+[[categories.code_review.rules]]
+weight = 0.25
+description = "High read ratio: majority of file actions are reads"
+
+[categories.code_review.rules.condition]
+type = "threshold"
+field = "read_ratio"
+op = "gt"
+value = 0.7
+
+[[categories.code_review.rules]]
+weight = 0.2
+description = "Grep used: searching for patterns across the codebase"
+
+[categories.code_review.rules.condition]
+type = "tool_present"
+tool = "Grep"
+
+[[categories.code_review.rules]]
+weight = 0.1
+description = "More than 5 tool calls: sustained review activity"
+
+[categories.code_review.rules.condition]
+type = "threshold"
+field = "total_tool_calls"
+op = "gt"
+value = 5.0
+
+[[categories.code_review.rules]]
+weight = 0.1
+description = "Touching more than 3 unique files: reviewing across the codebase"
+
+[categories.code_review.rules.condition]
+type = "threshold"
+field = "unique_file_count"
+op = "gt"
+value = 3.0
+
+[[categories.code_review.rules]]
+weight = 0.1
+description = "Code review rarely involves bash"
+
+[categories.code_review.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "lt"
+value = 0.1
+
+[[categories.code_review.rules]]
+weight = 0.15
+description = "Zero writes with sustained activity is a strong review pattern"
+
+[categories.code_review.rules.condition]
+type = "compound_all"
+
+[[categories.code_review.rules.condition.all]]
+type = "threshold"
+field = "write_ratio"
+op = "eq"
+value = 0.0
+
+[[categories.code_review.rules.condition.all]]
+type = "threshold"
+field = "total_tool_calls"
+op = "gt"
+value = 5.0
+
+[[categories.code_review.rules]]
+weight = 0.1
+description = "High search density (Grep+Glob fraction > 30%) signals systematic code review"
+
+[categories.code_review.rules.condition]
+type = "search_ratio_threshold"
+op = "gt"
+value = 0.3
+
+[[categories.code_review.rules]]
+weight = 0.1
+description = "Reading source code (not docs) with decent read ratio confirms code review"
+
+[categories.code_review.rules.condition]
+type = "compound_all"
+
+[[categories.code_review.rules.condition.all]]
+type = "bool_field"
+field = "has_doc_reads"
+expected = false
+
+[[categories.code_review.rules.condition.all]]
+type = "threshold"
+field = "read_ratio"
+op = "gt"
+value = 0.3
+
+[[categories.code_review.rules]]
+weight = -0.25
+description = "Any meaningful writes disqualify the heavy code review signal"
+
+[categories.code_review.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "gt"
+value = 0.3
+
+[[categories.code_review.rules]]
+weight = -0.15
+description = "Test commands are inconsistent with passive code review"
+
+[categories.code_review.rules.condition]
+type = "bool_field"
+field = "has_test_commands"
+expected = true
+
+[[categories.code_review.rules]]
+weight = -0.25
+description = "High bash ratio: running commands, not reviewing code"
+
+[categories.code_review.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "gt"
+value = 0.3
+
+[[categories.code_review.rules]]
+weight = -0.3
+description = "Very high bash ratio: definitely not code review"
+
+[categories.code_review.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "gte"
+value = 0.5
+
+[[categories.code_review.rules]]
+weight = -0.2
+description = "Doc reads signal context_loading, not code review"
+
+[categories.code_review.rules.condition]
+type = "bool_field"
+field = "has_doc_reads"
+expected = true
+
+[[categories.exploration.rules]]
+weight = 0.25
+description = "Moderate bash usage: running commands to explore the environment"
+
+[categories.exploration.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "gt"
+value = 0.2
+
+[[categories.exploration.rules]]
+weight = 0.15
+description = "Very high bash with no debugging indicators: curiosity-driven exploration"
+
+[categories.exploration.rules.condition]
+type = "compound_all"
+
+[[categories.exploration.rules.condition.all]]
+type = "threshold"
+field = "bash_ratio"
+op = "gt"
+value = 0.4
+
+[[categories.exploration.rules.condition.all]]
+type = "bool_field"
+field = "has_test_commands"
+expected = false
+
+[[categories.exploration.rules.condition.all]]
+type = "bool_field"
+field = "has_errors"
+expected = false
+
+[[categories.exploration.rules]]
+weight = 0.2
+description = "Reading many files: open-ended investigation"
+
+[categories.exploration.rules.condition]
+type = "threshold"
+field = "read_ratio"
+op = "gt"
+value = 0.4
+
+[[categories.exploration.rules]]
+weight = 0.2
+description = "Low write ratio: exploring rather than building"
+
+[categories.exploration.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "lt"
+value = 0.2
+
+[[categories.exploration.rules]]
+weight = 0.15
+description = "Touching more than 5 unique files: broad, unfocused exploration"
+
+[categories.exploration.rules.condition]
+type = "threshold"
+field = "unique_file_count"
+op = "gt"
+value = 5.0
+
+[[categories.exploration.rules]]
+weight = 0.15
+description = "Grep used: searching code during exploration"
+
+[categories.exploration.rules.condition]
+type = "tool_present"
+tool = "Grep"
+
+[[categories.exploration.rules]]
+weight = 0.1
+description = "Glob used: discovering files during exploration"
+
+[categories.exploration.rules.condition]
+type = "tool_present"
+tool = "Glob"
+
+[[categories.exploration.rules]]
+weight = 0.1
+description = "Fewer than 8 tool calls: short, focused exploration burst"
+
+[categories.exploration.rules.condition]
+type = "threshold"
+field = "total_tool_calls"
+op = "lt"
+value = 8.0
+
+[[categories.exploration.rules]]
+weight = -0.2
+description = "Structured doc reading signals context_loading, not open-ended exploration"
+
+[categories.exploration.rules.condition]
+type = "bool_field"
+field = "has_doc_reads"
+expected = true
+
+[[categories.exploration.rules]]
+weight = -0.15
+description = "Doc writing is not exploration"
+
+[categories.exploration.rules.condition]
+type = "bool_field"
+field = "has_doc_writes"
+expected = true
+
+[[categories.exploration.rules]]
+weight = -0.15
+description = "Heavy search with zero writes and low bash is a code review pattern, not exploration"
+
+[categories.exploration.rules.condition]
+type = "compound_all"
+
+[[categories.exploration.rules.condition.all]]
+type = "threshold"
+field = "write_ratio"
+op = "eq"
+value = 0.0
+
+[[categories.exploration.rules.condition.all]]
+type = "threshold"
+field = "bash_ratio"
+op = "lt"
+value = 0.1
+
+[[categories.exploration.rules.condition.all]]
+type = "tool_present"
+tool = "Grep"
+
+[[categories.exploration.rules.condition.all]]
+type = "tool_present"
+tool = "Glob"
+
+[[categories.exploration.rules]]
+weight = -0.1
+description = "Zero writes with high read ratio shifts signal toward context loading"
+
+[categories.exploration.rules.condition]
+type = "compound_all"
+
+[[categories.exploration.rules.condition.all]]
+type = "threshold"
+field = "write_ratio"
+op = "eq"
+value = 0.0
+
+[[categories.exploration.rules.condition.all]]
+type = "threshold"
+field = "read_ratio"
+op = "gt"
+value = 0.4
+
+[[categories.exploration.rules]]
+weight = -0.2
+description = "High write ratio is inconsistent with passive exploration"
+
+[categories.exploration.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "gt"
+value = 0.4
+
+[[categories.iteration.rules]]
+weight = 0.3
+description = "Edit or MultiEdit used: refining existing code rather than writing from scratch"
+
+[categories.iteration.rules.condition]
+type = "tool_pair_count_threshold"
+tool_a = "Edit"
+tool_b = "MultiEdit"
+op = "gt"
+value = 0
+
+[[categories.iteration.rules]]
+weight = 0.25
+description = "Test commands used: iterating toward passing tests"
+
+[categories.iteration.rules.condition]
+type = "bool_field"
+field = "has_test_commands"
+expected = true
+
+[[categories.iteration.rules]]
+weight = 0.2
+description = "Moderate write ratio (0.2–0.7): mix of reads and writes typical of iteration"
+
+[categories.iteration.rules.condition]
+type = "compound_all"
+
+[[categories.iteration.rules.condition.all]]
+type = "threshold"
+field = "write_ratio"
+op = "gt"
+value = 0.2
+
+[[categories.iteration.rules.condition.all]]
+type = "threshold"
+field = "write_ratio"
+op = "lt"
+value = 0.7
+
+[[categories.iteration.rules]]
+weight = 0.15
+description = "Build commands: compiling/checking after edits"
+
+[categories.iteration.rules.condition]
+type = "bool_field"
+field = "has_build_commands"
+expected = true
+
+[[categories.iteration.rules]]
+weight = 0.1
+description = "More than 4 tool calls indicates sustained iterative activity"
+
+[categories.iteration.rules.condition]
+type = "threshold"
+field = "total_tool_calls"
+op = "gt"
+value = 4.0
+
+[[categories.iteration.rules]]
+weight = -0.2
+description = "Very low write ratio: not doing meaningful edits"
+
+[categories.iteration.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "lt"
+value = 0.1
+
+[[categories.iteration.rules]]
+weight = -0.15
+description = "Fewer than 2 tool calls: too brief to be an iteration session"
+
+[categories.iteration.rules.condition]
+type = "threshold"
+field = "total_tool_calls"
+op = "lt"
+value = 2.0
+
+[[categories.iteration.rules]]
+weight = -0.1
+description = "High doc_write_ratio signals documentation work, not iteration"
+
+[categories.iteration.rules.condition]
+type = "threshold"
+field = "doc_write_ratio"
+op = "gt"
+value = 0.8
+
+[[categories.context_loading.rules]]
+weight = 0.35
+description = "Very low write ratio signals passive context gathering"
+
+[categories.context_loading.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "lt"
+value = 0.1
+
+[[categories.context_loading.rules]]
+weight = 0.3
+description = "High read ratio: majority of file actions were reads"
+
+[categories.context_loading.rules.condition]
+type = "threshold"
+field = "read_ratio"
+op = "gt"
+value = 0.7
+
+[[categories.context_loading.rules]]
+weight = 0.2
+description = "Moderate read ratio (0.4–0.7): partial read-heavy session"
+
+[categories.context_loading.rules.condition]
+type = "threshold"
+field = "read_ratio"
+op = "gt"
+value = 0.4
+
+[[categories.context_loading.rules]]
+weight = 0.2
+description = "Documentation files (*.md, README*) were read"
+
+[categories.context_loading.rules.condition]
+type = "bool_field"
+field = "has_doc_reads"
+expected = true
+
+[[categories.context_loading.rules]]
+weight = 0.1
+description = "More than 3 tool calls indicates a substantive session"
+
+[categories.context_loading.rules.condition]
+type = "threshold"
+field = "total_tool_calls"
+op = "gt"
+value = 3.0
+
+[[categories.context_loading.rules]]
+weight = 0.1
+description = "Touching more than 4 unique files suggests broad exploration"
+
+[categories.context_loading.rules.condition]
+type = "threshold"
+field = "unique_file_count"
+op = "gt"
+value = 4.0
+
+[[categories.context_loading.rules]]
+weight = 0.1
+description = "LS tool used: listing directories during context gathering"
+
+[categories.context_loading.rules.condition]
+type = "tool_present"
+tool = "LS"
+
+[[categories.context_loading.rules]]
+weight = 0.1
+description = "Glob tool used: pattern-based file discovery"
+
+[categories.context_loading.rules.condition]
+type = "tool_present"
+tool = "Glob"
+
+[[categories.context_loading.rules]]
+weight = 0.1
+description = "Grep tool used: searching code content"
+
+[categories.context_loading.rules.condition]
+type = "tool_present"
+tool = "Grep"
+
+[[categories.context_loading.rules]]
+weight = 0.1
+description = "Agent tool used: delegating sub-tasks during context loading"
+
+[categories.context_loading.rules.condition]
+type = "tool_present"
+tool = "Agent"
+
+[[categories.context_loading.rules]]
+weight = -0.3
+description = "High write ratio is inconsistent with passive context loading"
+
+[categories.context_loading.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "gt"
+value = 0.5
+
+[[categories.context_loading.rules]]
+weight = -0.2
+description = "Build commands signal active execution, not context loading"
+
+[categories.context_loading.rules.condition]
+type = "bool_field"
+field = "has_build_commands"
+expected = true
+
+[[categories.context_loading.rules]]
+weight = -0.1
+description = "Test commands signal active execution, not context loading"
+
+[categories.context_loading.rules.condition]
+type = "bool_field"
+field = "has_test_commands"
+expected = true
+
+[[categories.context_loading.rules]]
+weight = -0.1
+description = "Searching code without doc reads is a code review pattern, not context loading"
+
+[categories.context_loading.rules.condition]
+type = "compound_all"
+
+[[categories.context_loading.rules.condition.all]]
+type = "tool_present"
+tool = "Grep"
+
+[[categories.context_loading.rules.condition.all]]
+type = "tool_present"
+tool = "Glob"
+
+[[categories.context_loading.rules.condition.all]]
+type = "threshold"
+field = "write_ratio"
+op = "eq"
+value = 0.0
+
+[[categories.context_loading.rules.condition.all]]
+type = "bool_field"
+field = "has_doc_reads"
+expected = false
+
+[[categories.context_loading.rules]]
+weight = -0.2
+description = "Heavy bash usage signals active execution, not passive context gathering"
+
+[categories.context_loading.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "gt"
+value = 0.3
+
+[[categories.debugging.rules]]
+weight = 0.3
+description = "Test commands run: actively diagnosing failures"
+
+[categories.debugging.rules.condition]
+type = "bool_field"
+field = "has_test_commands"
+expected = true
+
+[[categories.debugging.rules]]
+weight = 0.25
+description = "High bash ratio: running commands to inspect state"
+
+[categories.debugging.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "gt"
+value = 0.3
+
+[[categories.debugging.rules]]
+weight = 0.15
+description = "Reading many files: examining code to understand failures"
+
+[categories.debugging.rules.condition]
+type = "threshold"
+field = "read_ratio"
+op = "gt"
+value = 0.5
+
+[[categories.debugging.rules]]
+weight = 0.1
+description = "Low write ratio: diagnosing rather than fixing"
+
+[categories.debugging.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "lt"
+value = 0.3
+
+[[categories.debugging.rules]]
+weight = 0.2
+description = "Errors observed in bash output: clear debugging signal"
+
+[categories.debugging.rules.condition]
+type = "bool_field"
+field = "has_errors"
+expected = true
+
+[[categories.debugging.rules]]
+weight = 0.25
+description = "Many bash invocations with few writes: running to inspect, not building"
+
+[categories.debugging.rules.condition]
+type = "compound_all"
+
+[[categories.debugging.rules.condition.all]]
+type = "tool_count_threshold"
+tool = "Bash"
+op = "gt"
+value = 2
+
+[[categories.debugging.rules.condition.all]]
+type = "threshold"
+field = "write_ratio"
+op = "lt"
+value = 0.2
+
+[[categories.debugging.rules]]
+weight = -0.3
+description = "High write ratio means fixing (iteration), not debugging"
+
+[categories.debugging.rules.condition]
+type = "threshold"
+field = "write_ratio"
+op = "gt"
+value = 0.6
+
+[[categories.debugging.rules]]
+weight = -0.15
+description = "Pure bash with no test commands and no errors suggests exploration, not debugging"
+
+[categories.debugging.rules.condition]
+type = "compound_all"
+
+[[categories.debugging.rules.condition.all]]
+type = "threshold"
+field = "bash_ratio"
+op = "gt"
+value = 0.4
+
+[[categories.debugging.rules.condition.all]]
+type = "bool_field"
+field = "has_test_commands"
+expected = false
+
+[[categories.debugging.rules.condition.all]]
+type = "bool_field"
+field = "has_errors"
+expected = false
+
+[[categories.debugging.rules]]
+weight = -0.15
+description = "Doc writing is not debugging"
+
+[categories.debugging.rules.condition]
+type = "bool_field"
+field = "has_doc_writes"
+expected = true
+

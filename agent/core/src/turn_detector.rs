@@ -2505,6 +2505,7 @@ mod tests {
                     result.runner_up_category.as_deref(),
                     result.runner_up_confidence.map(|c| c as f64),
                     std::slice::from_ref(&result.evidence),
+                    None,
                 )
                 .await
                 .expect("upsert classification");

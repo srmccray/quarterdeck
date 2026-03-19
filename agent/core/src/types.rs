@@ -263,6 +263,7 @@ pub struct Classification {
     pub runner_up_category_id: Option<String>,
     pub runner_up_confidence: Option<f64>,
     pub evidence: Vec<String>,
+    pub notes: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
