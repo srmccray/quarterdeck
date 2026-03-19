@@ -28,6 +28,8 @@ fn score_context_loading(stats: &ToolStats) -> f32 {
     }
     if stats.read_ratio > 0.7 {
         score += 0.30;
+    } else if stats.read_ratio > 0.4 {
+        score += 0.20;
     }
     if stats.has_doc_reads {
         score += 0.20;
@@ -47,6 +49,9 @@ fn score_context_loading(stats: &ToolStats) -> f32 {
     if stats.tool_counts.contains_key("Grep") {
         score += 0.10;
     }
+    if stats.tool_counts.contains_key("Agent") {
+        score += 0.10;
+    }
 
     // Penalties
     if stats.write_ratio > 0.5 {
@@ -57,6 +62,18 @@ fn score_context_loading(stats: &ToolStats) -> f32 {
     }
     if stats.has_test_commands {
         score -= 0.10;
+    }
+    // Searching code without doc reads = review, not context loading
+    if stats.tool_counts.contains_key("Grep")
+        && stats.tool_counts.contains_key("Glob")
+        && stats.write_ratio == 0.0
+        && !stats.has_doc_reads
+    {
+        score -= 0.10;
+    }
+    // Heavy bash = active execution, not passive context gathering
+    if stats.bash_ratio > 0.3 {
+        score -= 0.20;
     }
 
     score.clamp(0.0, 1.0)
@@ -217,6 +234,17 @@ fn score_exploration(stats: &ToolStats) -> f32 {
 
     // Penalties: structured doc reading = context_loading, not exploration
     if stats.has_doc_reads {
+        score -= 0.20;
+    }
+    // Heavy search with zero writes and low bash = code review, not exploration
+    if stats.write_ratio == 0.0
+        && stats.bash_ratio < 0.1
+        && stats.tool_counts.contains_key("Grep")
+        && stats.tool_counts.contains_key("Glob")
+    {
+        score -= 0.15;
+    }
+    if stats.write_ratio == 0.0 && stats.read_ratio > 0.4 {
         score -= 0.10;
     }
     if stats.write_ratio > 0.4 {
@@ -231,6 +259,10 @@ fn score_documentation(stats: &ToolStats) -> f32 {
 
     if stats.has_doc_writes {
         score += 0.50;
+        // Writing docs with any write activity is a strong confirmation
+        if stats.write_ratio > 0.0 {
+            score += 0.30;
+        }
     }
     if stats.has_doc_reads {
         score += 0.20;
@@ -276,12 +308,36 @@ fn score_code_review(stats: &ToolStats) -> f32 {
         score += 0.10;
     }
 
+    // Zero writes with sustained activity = review pattern
+    if stats.write_ratio == 0.0 && stats.total_tool_calls > 5 {
+        score += 0.15;
+    }
+    // High search density (Grep+Glob relative to total calls)
+    let search_count = *stats.tool_counts.get("Grep").unwrap_or(&0)
+        + *stats.tool_counts.get("Glob").unwrap_or(&0);
+    let search_ratio = search_count as f32 / stats.total_tool_calls.max(1) as f32;
+    if search_ratio > 0.3 {
+        score += 0.10;
+    }
+    // Reading source code, not docs = code review
+    if !stats.has_doc_reads && stats.read_ratio > 0.3 {
+        score += 0.10;
+    }
+
     // Penalty: any writes disqualify heavy code review signal
     if stats.write_ratio > 0.3 {
         score -= 0.25;
     }
     if stats.has_test_commands {
         score -= 0.15;
+    }
+    // High bash = running commands, not reviewing code
+    if stats.bash_ratio > 0.3 {
+        score -= 0.25;
+    }
+    // Doc reads = context_loading signal, not code review
+    if stats.has_doc_reads {
+        score -= 0.20;
     }
 
     score.clamp(0.0, 1.0)
@@ -446,7 +502,21 @@ pub fn classify(stats: &ToolStats) -> ClassificationResult {
     let (winner_cat, winner_score) = scores[0];
     let (runner_up_cat, runner_up_score) = scores.get(1).copied().unwrap_or(("", 0.0));
 
-    let confidence = compute_confidence(winner_score, runner_up_score, stats.total_tool_calls);
+    // Scale floor for high-signal documentation turns.
+    // Short doc-write turns (e.g. Bash×2 + Write×1 for a .md file) are complete,
+    // not under-sampled: the has_doc_writes signal (+0.50) is definitive.
+    // Flooring at scale_factor(5) = 0.85 prevents the raw event count from
+    // burying a strong signal beneath the 0.6 confidence threshold.
+    let adjusted_event_count = if winner_cat == "documentation"
+        && stats.has_doc_writes
+        && winner_score >= 0.45
+    {
+        stats.total_tool_calls.max(5)
+    } else {
+        stats.total_tool_calls
+    };
+
+    let confidence = compute_confidence(winner_score, runner_up_score, adjusted_event_count);
 
     let (category, runner_up_category, runner_up_confidence) = if confidence < 0.6 {
         // Demote winner to runner-up slot so data is preserved
@@ -906,7 +976,209 @@ mod tests {
         assert_eq!(result.method, "heuristic");
     }
 
-    // 14. Zero tool calls → "discussion" with confidence 0.7
+    // 14. context_loading wins over exploration for read-heavy zero-write turns with doc reads
+    //     and an Agent tool call (the motivating example from the task).
+    #[test]
+    fn test_context_loading_beats_exploration_read_heavy_with_agent_and_doc_reads() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Read".to_string(), 10u32);
+        tool_counts.insert("Bash".to_string(), 7u32);
+        tool_counts.insert("Agent".to_string(), 1u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 18,
+            read_count: 10,
+            write_count: 0,
+            bash_count: 7,
+            tool_counts,
+            write_ratio: 0.00,
+            read_ratio: 0.56,
+            bash_ratio: 0.39,
+            has_doc_reads: true,
+            unique_file_count: 10,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "context_loading",
+            "read_ratio=0.56, write_ratio=0.00, has_doc_reads=true, Agent present should be context_loading, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+        assert!(
+            result.confidence >= 0.60,
+            "context_loading confidence should be >= 0.60, got {:.2}",
+            result.confidence
+        );
+    }
+
+    // 15. Exploration still wins for high-bash, no-doc-reads, low-read turns
+    #[test]
+    fn test_exploration_wins_high_bash_no_doc_reads_low_reads() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Bash".to_string(), 8u32);
+        tool_counts.insert("Grep".to_string(), 2u32);
+        tool_counts.insert("Read".to_string(), 1u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 11,
+            read_count: 1,
+            write_count: 0,
+            bash_count: 8,
+            tool_counts,
+            write_ratio: 0.00,
+            read_ratio: 0.09,
+            bash_ratio: 0.73,
+            has_doc_reads: false,
+            unique_file_count: 4,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "exploration",
+            "bash_ratio=0.73, no doc reads, no Agent, low read_ratio should be exploration, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 16. Scale floor: short doc-write turn (3 tool calls: Write×2, Read×1) fires
+    //     all documentation signals (has_doc_writes, has_doc_reads, bash_ratio=0, write_ratio>0.4)
+    //     giving score=0.95.  Without the floor, scale_factor(3)=0.65 yields confidence≈0.51
+    //     (below threshold).  With the floor (adjusted_count=5, scale=0.85) confidence≈0.66.
+    #[test]
+    fn test_classification_short_doc_write_turn_clears_confidence_threshold() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Write".to_string(), 2u32);
+        tool_counts.insert("Read".to_string(), 1u32);
+
+        let stats = ToolStats {
+            total_tool_calls: 3,
+            read_count: 1,
+            write_count: 2,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.67,
+            read_ratio: 0.33,
+            bash_ratio: 0.0,
+            has_doc_writes: true,
+            has_doc_reads: true,
+            unique_file_count: 1,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "documentation",
+            "3-tool-call turn (Write×2, Read×1) with has_doc_writes=true, has_doc_reads=true should classify as documentation, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+        assert!(
+            result.confidence > 0.30,
+            "doc-write turn should have confidence above 0.30, got {:.2}",
+            result.confidence
+        );
+    }
+
+    // 17. code_review: Read×10, Glob×4, Grep×3, zero writes, zero bash → code_review ≥ 0.60
+    #[test]
+    fn test_code_review_read_glob_grep_zero_writes_classifies_with_confidence() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Read".to_string(), 10u32);
+        tool_counts.insert("Glob".to_string(), 4u32);
+        tool_counts.insert("Grep".to_string(), 3u32);
+        let total = 17u32;
+        let stats = ToolStats {
+            total_tool_calls: total,
+            read_count: 10,
+            write_count: 0,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 10.0 / total as f32,
+            bash_ratio: 0.0,
+            unique_file_count: 6,
+            has_doc_reads: false,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "code_review",
+            "Read×10+Glob×4+Grep×3, zero writes, zero bash should classify as code_review, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+        assert!(
+            result.confidence >= 0.60,
+            "code_review confidence should be >= 0.60, got {:.2}",
+            result.confidence
+        );
+    }
+
+    // 18. code_review with has_doc_reads=true should not win as code_review;
+    //     context_loading is the better fit when documentation files are present.
+    #[test]
+    fn test_code_review_with_doc_reads_defers_to_context_loading() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Read".to_string(), 10u32);
+        tool_counts.insert("Glob".to_string(), 4u32);
+        tool_counts.insert("Grep".to_string(), 3u32);
+        tool_counts.insert("LS".to_string(), 2u32);
+        let total = 19u32;
+        let stats = ToolStats {
+            total_tool_calls: total,
+            read_count: 10,
+            write_count: 0,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 10.0 / total as f32,
+            bash_ratio: 0.0,
+            unique_file_count: 8,
+            has_doc_reads: true,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_ne!(
+            result.category, "code_review",
+            "has_doc_reads=true should steer away from code_review, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // 19. Exploration still wins for bash-heavy turns even with Grep present,
+    //     as long as bash_ratio is above 0.1 (the exploration suppression only fires
+    //     when both Grep AND Glob are present and bash_ratio < 0.1).
+    #[test]
+    fn test_exploration_bash_heavy_with_grep_no_glob_still_exploration() {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Bash".to_string(), 5u32);
+        tool_counts.insert("Grep".to_string(), 2u32);
+        tool_counts.insert("Read".to_string(), 3u32);
+        let total = 10u32;
+        let stats = ToolStats {
+            total_tool_calls: total,
+            read_count: 3,
+            write_count: 0,
+            bash_count: 5,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 3.0 / total as f32,
+            bash_ratio: 5.0 / total as f32,
+            unique_file_count: 4,
+            ..base_stats()
+        };
+
+        let result = classify(&stats);
+        assert_eq!(
+            result.category, "exploration",
+            "Bash×5+Grep×2+Read×3, bash_ratio=0.5, no Glob should be exploration, got: {} (confidence {:.2})",
+            result.category, result.confidence
+        );
+    }
+
+        // 17. Zero tool calls → "discussion" with confidence 0.7
     #[test]
     fn test_zero_tool_calls_classifies_as_discussion() {
         let stats = ToolStats {
