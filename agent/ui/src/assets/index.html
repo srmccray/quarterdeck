@@ -673,6 +673,8 @@ const CATEGORY_COLORS = {
   debugging:       { bg: '#fef3c7', fg: '#92400e' },
   exploration:     { bg: '#f3e8ff', fg: '#6b21a8' },
   context_loading: { bg: '#e0f2fe', fg: '#075985' },
+  planning:        { bg: '#ede9fe', fg: '#5b21b6' },
+  discussion:      { bg: '#ccfbf1', fg: '#0f766e' },
   unclassified:    { bg: '#f3f4f6', fg: '#6b7280' },
 };
 
@@ -691,6 +693,8 @@ function categoryLabel(id) {
     debugging:       'Debugging',
     exploration:     'Exploration',
     context_loading: 'Context Loading',
+    planning:        'Planning',
+    discussion:      'Discussion',
     unclassified:    'Unclassified',
   };
   return labels[id] || id.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());

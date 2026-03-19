@@ -437,6 +437,119 @@ impl Store {
             .collect()
     }
 
+    /// Fetch turns for a session with optional confidence range, review status,
+    /// and sort order filters.
+    ///
+    /// - `confidence_min` / `confidence_max`: filter by heuristic classification
+    ///   confidence (inclusive). When provided a JOIN on classifications is added.
+    /// - `reviewed`: `true` = turn has at least one `method = 'human'`
+    ///   classification; `false` = no human classification; `None` = all turns.
+    /// - `sort_by`: `"confidence"` orders by heuristic confidence ASC;
+    ///   any other value (or `None`) orders by `created_at DESC` (default).
+    ///
+    /// When no filters are supplied the results are identical to
+    /// [`get_turns_for_session`] except for the default sort order
+    /// (`created_at DESC` instead of `ordinal ASC`).
+    pub async fn get_turns_for_session_filtered(
+        &self,
+        session_id: &str,
+        confidence_min: Option<f64>,
+        confidence_max: Option<f64>,
+        reviewed: Option<bool>,
+        sort_by: Option<&str>,
+    ) -> Result<Vec<Turn>> {
+        // Whether confidence filters are active — requires a JOIN.
+        let needs_confidence_join =
+            confidence_min.is_some() || confidence_max.is_some() || sort_by == Some("confidence");
+
+        let mut q = String::from(
+            r#"
+            SELECT t.id, t.session_id, t.ordinal, t.started_at, t.ended_at,
+                   t.duration_ms, t.event_count, t.tool_stats, t.intent_label,
+                   t.status, t.created_at
+            FROM turns t
+            "#,
+        );
+
+        if needs_confidence_join {
+            q.push_str(
+                r#"
+                LEFT JOIN classifications heur
+                  ON heur.turn_id = t.id
+                  AND heur.method = 'heuristic'
+                "#,
+            );
+        }
+
+        if reviewed.is_some() {
+            q.push_str(
+                r#"
+                LEFT JOIN classifications human_class
+                  ON human_class.turn_id = t.id
+                  AND human_class.method = 'human'
+                "#,
+            );
+        }
+
+        let mut conditions: Vec<&str> = vec!["t.session_id = ?"];
+
+        if confidence_min.is_some() {
+            conditions.push("heur.confidence >= ?");
+        }
+        if confidence_max.is_some() {
+            conditions.push("heur.confidence <= ?");
+        }
+        if let Some(rev) = reviewed {
+            if rev {
+                conditions.push("human_class.id IS NOT NULL");
+            } else {
+                conditions.push("human_class.id IS NULL");
+            }
+        }
+
+        q.push_str("WHERE ");
+        q.push_str(&conditions.join(" AND "));
+
+        if sort_by == Some("confidence") {
+            q.push_str(" ORDER BY heur.confidence ASC");
+        } else {
+            q.push_str(" ORDER BY t.created_at DESC");
+        }
+
+        let mut qb = sqlx::query(&q).bind(session_id);
+
+        if let Some(min) = confidence_min {
+            qb = qb.bind(min);
+        }
+        if let Some(max) = confidence_max {
+            qb = qb.bind(max);
+        }
+
+        let rows = qb
+            .fetch_all(&self.pool)
+            .await
+            .context("fetching filtered turns for session")?;
+
+        rows.into_iter()
+            .map(|r: sqlx::sqlite::SqliteRow| {
+                use sqlx::Row;
+                build_turn(
+                    r.try_get("id")?,
+                    r.try_get("session_id")?,
+                    r.try_get("ordinal")?,
+                    r.try_get("started_at")?,
+                    r.try_get("ended_at")?,
+                    r.try_get("duration_ms")?,
+                    r.try_get("event_count")?,
+                    r.try_get("tool_stats")?,
+                    r.try_get("intent_label")?,
+                    r.try_get("status")?,
+                    r.try_get("created_at")?,
+                )
+            })
+            .collect()
+    }
+
     // ── Classifications ───────────────────────────────────────────────────────
 
     /// Insert or replace a classification for a (turn_id, method) pair.
@@ -1687,7 +1800,7 @@ mod tests {
             .await
             .expect("count");
 
-        assert_eq!(count, 10, "10 categories seeded by migrations 103 and 113");
+        assert_eq!(count, 11, "11 categories seeded by migrations 103, 113, and 114");
     }
 
     #[tokio::test]
@@ -1707,6 +1820,7 @@ mod tests {
             "code_review",
             "context_loading",
             "debugging",
+            "discussion",
             "documentation",
             "exploration",
             "generation",
