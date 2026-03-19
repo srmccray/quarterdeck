@@ -633,13 +633,18 @@ const SESSION_STATUS_STYLES = {
   system:      { bg: '#f3f4f6', fg: '#4b5563' },
 };
 
+const TURN_STATUS_STYLES = {
+  ...SESSION_STATUS_STYLES,
+  user_interrupt: { bg: '#ede9fe', fg: '#5b21b6' },
+};
+
 function sessionStatusBadge(status) {
   const style = SESSION_STATUS_STYLES[status] || { bg: '#f3f4f6', fg: '#374151' };
   return `<span class="badge" style="background:${style.bg};color:${style.fg}">${escHtml(status)}</span>`;
 }
 
 function turnStatusBadge(status) {
-  const style = SESSION_STATUS_STYLES[status] || { bg: '#f3f4f6', fg: '#374151' };
+  const style = TURN_STATUS_STYLES[status] || { bg: '#f3f4f6', fg: '#374151' };
   return `<span class="badge" style="background:${style.bg};color:${style.fg}">${escHtml(status)}</span>`;
 }
 

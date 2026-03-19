@@ -118,7 +118,7 @@ fn extract_file_references(
             (refs, lines_added, lines_removed)
         }
         "Edit" => {
-            let (lines_added, lines_removed) = lines_for_edit(tool_response);
+            let (lines_added, lines_removed) = lines_for_edit(tool_input);
             let refs = single_file_ref(
                 tool_input,
                 "file_path",
@@ -200,27 +200,22 @@ fn lines_for_write(tool_input: &serde_json::Value) -> (Option<i32>, Option<i32>)
         .unwrap_or((None, None))
 }
 
-/// For Edit tool: count `+` / `-` prefix lines from diff in tool_response if available.
-fn lines_for_edit(
-    tool_response: &serde_json::Value,
-) -> (Option<i32>, Option<i32>) {
-    // tool_response may be a string diff or a JSON object with a "output" / "content" field
-    let diff_text = extract_text_from_response(tool_response);
-    if let Some(diff) = diff_text {
-        let mut added = 0i32;
-        let mut removed = 0i32;
-        for line in diff.lines() {
-            if line.starts_with('+') && !line.starts_with("+++") {
-                added += 1;
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                removed += 1;
-            }
-        }
-        if added > 0 || removed > 0 {
-            return (Some(added), Some(removed));
-        }
-    }
-    (None, None)
+/// For Edit tool: count lines in `tool_input.old_string` and `tool_input.new_string`.
+///
+/// Returns `(lines_added, lines_removed)` where lines_added is the line count of
+/// new_string and lines_removed is the line count of old_string.
+fn lines_for_edit(tool_input: &serde_json::Value) -> (Option<i32>, Option<i32>) {
+    let old_lines = tool_input
+        .get("old_string")
+        .and_then(|v| v.as_str())
+        .map(|s| s.lines().count() as i32)
+        .unwrap_or(0);
+    let new_lines = tool_input
+        .get("new_string")
+        .and_then(|v| v.as_str())
+        .map(|s| s.lines().count() as i32)
+        .unwrap_or(0);
+    (Some(new_lines), Some(old_lines))
 }
 
 /// Extract a plain text string from a tool_response value, regardless of shape.
@@ -447,20 +442,22 @@ mod tests {
     }
 
     #[test]
-    fn test_lines_for_edit_counts_diff_lines_from_string_response() {
-        let diff = "+++ new\n--- old\n+added line\n-removed line\n unchanged";
-        let response = serde_json::Value::String(diff.to_owned());
-        let (added, removed) = lines_for_edit(&response);
-        assert_eq!(added, Some(1));
-        assert_eq!(removed, Some(1));
+    fn test_lines_for_edit_counts_lines_from_old_and_new_string() {
+        let input = serde_json::json!({
+            "old_string": "line one\nline two\nline three",
+            "new_string": "line one\nreplacement"
+        });
+        let (added, removed) = lines_for_edit(&input);
+        assert_eq!(added, Some(2), "new_string has 2 lines");
+        assert_eq!(removed, Some(3), "old_string has 3 lines");
     }
 
     #[test]
-    fn test_lines_for_edit_returns_none_for_empty_response() {
-        let response = serde_json::json!({});
-        let (added, removed) = lines_for_edit(&response);
-        assert_eq!(added, None);
-        assert_eq!(removed, None);
+    fn test_lines_for_edit_returns_zero_counts_when_strings_missing() {
+        let input = serde_json::json!({});
+        let (added, removed) = lines_for_edit(&input);
+        assert_eq!(added, Some(0));
+        assert_eq!(removed, Some(0));
     }
 
     #[test]

@@ -308,12 +308,15 @@ mod tests {
 
     #[test]
     fn test_post_tool_use_edit_tool_extracts_file_reference_with_action_write() {
-        let diff = "+++ b/src/lib.rs\n--- a/src/lib.rs\n+new line\n-old line\n context";
         let input = serde_json::json!({
             "session_id": "sess-01",
             "tool_name": "Edit",
-            "tool_input": { "file_path": "/src/lib.rs" },
-            "tool_response": diff,
+            "tool_input": {
+                "file_path": "/src/lib.rs",
+                "old_string": "old line\nextra old line",
+                "new_string": "new line"
+            },
+            "tool_response": {},
             "is_error": false
         });
         let event =
@@ -322,8 +325,8 @@ mod tests {
         match event.payload {
             CoreEventPayload::PostToolUse(p) => {
                 assert_eq!(p.file_references[0].action, FileAction::Write);
-                assert_eq!(p.lines_added, Some(1));
-                assert_eq!(p.lines_removed, Some(1));
+                assert_eq!(p.lines_added, Some(1), "new_string has 1 line");
+                assert_eq!(p.lines_removed, Some(2), "old_string has 2 lines");
             }
             _ => panic!("unexpected payload variant"),
         }

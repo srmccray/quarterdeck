@@ -177,6 +177,40 @@ impl TurnAccumulator {
             .context("closing turn on UserPromptSubmit")?;
         }
 
+        // User interrupt: a user message typed mid-turn, wrapped by Claude Code in a
+        // <system-reminder> block.  Extract the real message and record it as a
+        // "user_interrupt" turn so the engineer's input is not lost.
+        if let Some(user_message) = extract_user_interrupt(&prompt_text) {
+            let ordinal = sess.next_ordinal;
+            sess.next_ordinal += 1;
+            sess.event_count += 1;
+
+            let turn_id = self
+                .store
+                .upsert_turn(
+                    &sess.session_id,
+                    ordinal,
+                    event.occurred_at,
+                    Some(event.occurred_at),
+                    Some(0),
+                    0,
+                    &ToolStats::default(),
+                    None,
+                    Some("user_interrupt"),
+                )
+                .await
+                .context("upserting user_interrupt turn")?;
+
+            // Store the extracted user message — not the raw system-reminder wrapper.
+            self.store
+                .insert_raw_prompt(&turn_id, &sess.session_id, &user_message, event.occurred_at)
+                .await
+                .context("inserting raw prompt for user_interrupt turn")?;
+
+            // open_turn remains None — interrupt turns don't accumulate tool events.
+            return Ok(Some(TurnUpdate::TurnClosed { turn_id }));
+        }
+
         // System-generated prompts (task notifications, reminders, command messages)
         // are recorded but closed immediately with status = "system" and duration_ms = 0.
         // They do NOT become the open_turn so subsequent tool events don't accumulate on them.
@@ -661,6 +695,42 @@ pub fn update_tool_stats(stats: &mut ToolStats, payload: &PostToolUsePayload) {
 
 // ── Detection helpers ─────────────────────────────────────────────────────────
 
+/// Extract the user message from a mid-turn interrupt wrapped in a `<system-reminder>`.
+///
+/// When an engineer types a message while Claude is working, Claude Code wraps it:
+/// ```text
+/// <system-reminder>
+/// The user sent a new message while you were working:
+/// <the actual message>
+///
+/// IMPORTANT: After completing your current task, you MUST address the user's message above.
+/// </system-reminder>
+/// ```
+///
+/// Returns `Some(extracted_message)` when this pattern is detected, `None` otherwise.
+/// Must be checked BEFORE `is_system_prompt` because the wrapper starts with `<system-reminder>`.
+pub fn extract_user_interrupt(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim();
+    if !trimmed.starts_with("<system-reminder>") {
+        return None;
+    }
+    let marker = "The user sent a new message while you were working:\n";
+    let start = trimmed.find(marker)?;
+    let msg_start = start + marker.len();
+    let remaining = &trimmed[msg_start..];
+    // Message ends before "IMPORTANT:" or before "</system-reminder>"
+    let end = remaining
+        .find("\nIMPORTANT:")
+        .or_else(|| remaining.find("\n</system-reminder>"))
+        .unwrap_or(remaining.len());
+    let message = remaining[..end].trim().to_string();
+    if message.is_empty() {
+        None
+    } else {
+        Some(message)
+    }
+}
+
 /// Returns `true` if the prompt is system-generated rather than typed by an engineer.
 ///
 /// Claude Code fires `UserPromptSubmit` for both real engineer prompts and
@@ -668,6 +738,9 @@ pub fn update_tool_stats(stats: &mut ToolStats, payload: &PostToolUsePayload) {
 /// messages). System prompts start with a recognised XML tag and should be
 /// recorded with `status = "system"` rather than going through the normal
 /// turn lifecycle.
+///
+/// Note: `extract_user_interrupt` must be checked first because user interrupts
+/// also start with `<system-reminder>`.
 pub fn is_system_prompt(prompt: &str) -> bool {
     let trimmed = prompt.trim_start();
     trimmed.starts_with("<task-notification>")
@@ -816,7 +889,7 @@ mod tests {
         testutil::{test_store, EventBuilder},
         types::{
             CoreEventPayload, CoreEventType, FileAction, FileReference, PostToolUsePayload,
-            PreCompactPayload, SessionEndPayload, SessionStartPayload,
+            PreCompactPayload, SessionEndPayload, SessionStartPayload, UserPromptSubmitPayload,
         },
     };
 
@@ -1135,6 +1208,145 @@ mod tests {
         assert!(
             turns[0].tool_stats.has_doc_reads,
             "has_doc_reads should be true for Read on README.md"
+        );
+    }
+
+    // ── Unit tests for extract_user_interrupt ─────────────────────────────────
+
+    #[test]
+    fn test_extract_user_interrupt_returns_message_from_valid_wrapper() {
+        let prompt = "<system-reminder>\nThe user sent a new message while you were working:\ncan we add a todo in the area of code where we'd actually exclude so that we don't forget this down the road\n\nIMPORTANT: After completing your current task, you MUST address the user's message above. Do not ignore it.\n</system-reminder>";
+        let result = extract_user_interrupt(prompt);
+        assert_eq!(
+            result,
+            Some("can we add a todo in the area of code where we'd actually exclude so that we don't forget this down the road".to_string()),
+            "should extract the user message from the interrupt wrapper"
+        );
+    }
+
+    #[test]
+    fn test_extract_user_interrupt_returns_none_for_regular_system_reminder() {
+        let prompt = "<system-reminder>\nThe task tools haven't been used recently. Remember to use them to make progress.\n</system-reminder>";
+        let result = extract_user_interrupt(prompt);
+        assert!(
+            result.is_none(),
+            "should return None for system-reminders that are not user interrupts"
+        );
+    }
+
+    #[test]
+    fn test_extract_user_interrupt_returns_none_for_task_notification() {
+        let prompt = "<task-notification>\nSome task message here.\n</task-notification>";
+        assert!(
+            extract_user_interrupt(prompt).is_none(),
+            "should return None for non-system-reminder tags"
+        );
+    }
+
+    #[test]
+    fn test_extract_user_interrupt_returns_none_for_plain_user_prompt() {
+        let prompt = "implement the feature described in the spec";
+        assert!(
+            extract_user_interrupt(prompt).is_none(),
+            "should return None for plain user prompts"
+        );
+    }
+
+    #[test]
+    fn test_extract_user_interrupt_handles_no_important_line() {
+        // Edge case: wrapper without the IMPORTANT: trailer
+        let prompt = "<system-reminder>\nThe user sent a new message while you were working:\nhello there\n</system-reminder>";
+        let result = extract_user_interrupt(prompt);
+        assert_eq!(
+            result,
+            Some("hello there".to_string()),
+            "should extract message even without IMPORTANT trailer"
+        );
+    }
+
+    #[test]
+    fn test_extract_user_interrupt_trims_whitespace_around_message() {
+        let prompt = "<system-reminder>\nThe user sent a new message while you were working:\n  \n  trimmed message  \n\nIMPORTANT: do something.\n</system-reminder>";
+        let result = extract_user_interrupt(prompt);
+        assert_eq!(
+            result,
+            Some("trimmed message".to_string()),
+            "should trim surrounding whitespace from extracted message"
+        );
+    }
+
+    #[test]
+    fn test_extract_user_interrupt_returns_none_for_empty_message() {
+        let prompt = "<system-reminder>\nThe user sent a new message while you were working:\n\nIMPORTANT: do something.\n</system-reminder>";
+        let result = extract_user_interrupt(prompt);
+        assert!(
+            result.is_none(),
+            "should return None when the extracted message is empty"
+        );
+    }
+
+    /// Integration: a user_interrupt turn should store the extracted message, not the raw wrapper.
+    #[tokio::test]
+    async fn test_user_interrupt_turn_stores_extracted_message_not_wrapper() {
+        let store = test_store().await;
+        let mut acc = TurnAccumulator::new(store);
+        let key = "interrupt-session";
+
+        let interrupt_prompt = "<system-reminder>\nThe user sent a new message while you were working:\nplease add a comment here\n\nIMPORTANT: After completing your current task, you MUST address the user's message above.\n</system-reminder>";
+
+        let events = [
+            session_start_event(key),
+            user_prompt_event(key, 100),
+            {
+                // A user interrupt arrives mid-turn
+                CoreEvent {
+                    idempotency_key: format!("claude-code-{key}-UserPromptSubmit-interrupt-200"),
+                    source: "claude-code".to_string(),
+                    session_key: key.to_string(),
+                    event_type: CoreEventType::UserPromptSubmit,
+                    occurred_at: Utc::now() + chrono::Duration::milliseconds(200),
+                    payload: CoreEventPayload::UserPromptSubmit(UserPromptSubmitPayload {
+                        prompt_text: interrupt_prompt.to_string(),
+                        token_count: None,
+                    }),
+                    branch: Some("main".to_string()),
+                    cwd: "/tmp/test".to_string(),
+                }
+            },
+            session_end_event(key),
+        ];
+
+        for event in &events {
+            acc.process_event(event).await.expect("process event");
+        }
+
+        let sessions = acc.store.list_sessions(10, 0).await.expect("sessions");
+        let turns = acc.store.get_turns_for_session(&sessions[0].id).await.expect("turns");
+
+        // Should have: the original turn (interrupted → closed) + the interrupt turn
+        let interrupt_turn = turns.iter().find(|t| t.status == "user_interrupt");
+        assert!(interrupt_turn.is_some(), "should have a user_interrupt turn");
+
+        let interrupt_turn = interrupt_turn.unwrap();
+        assert_eq!(
+            interrupt_turn.duration_ms,
+            Some(0),
+            "user_interrupt turn should have duration_ms = 0"
+        );
+
+        // Verify the stored prompt is the extracted message, not the raw wrapper.
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT prompt_text FROM raw_prompts WHERE turn_id = ?",
+        )
+        .bind(&interrupt_turn.id)
+        .fetch_optional(acc.store.pool())
+        .await
+        .expect("query raw_prompts");
+
+        assert_eq!(
+            raw,
+            Some("please add a comment here".to_string()),
+            "raw_prompts should store the extracted user message, not the system-reminder wrapper"
         );
     }
 
