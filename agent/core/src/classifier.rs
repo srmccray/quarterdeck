@@ -1,3 +1,4 @@
+use crate::classifier_config::{CategoryConfig, ClassifierConfig, CompareOp, Condition};
 use crate::types::ToolStats;
 
 /// The result of classifying a turn via heuristic scoring.
@@ -16,420 +17,156 @@ pub struct ClassificationResult {
     pub runner_up_confidence: Option<f32>,
 }
 
-// ── Per-category scoring functions ───────────────────────────────────────────
-// Each returns a raw score in [0.0, 1.0].  All implement the rules from
-// Section 7 of .claude_docs/phase-1-spec.md verbatim.
+// ── Field accessors ───────────────────────────────────────────────────────────
 
-fn score_context_loading(stats: &ToolStats) -> f32 {
-    let mut score = 0.0_f32;
-
-    if stats.write_ratio < 0.1 {
-        score += 0.35;
+/// Map a string field name to the corresponding numeric value from `ToolStats`.
+fn get_stats_field(stats: &ToolStats, field: &str) -> f64 {
+    match field {
+        "write_ratio" => stats.write_ratio as f64,
+        "read_ratio" => stats.read_ratio as f64,
+        "bash_ratio" => stats.bash_ratio as f64,
+        "total_tool_calls" => stats.total_tool_calls as f64,
+        "unique_file_count" => stats.unique_file_count as f64,
+        "total_lines_changed" => stats.total_lines_changed as f64,
+        "doc_write_ratio" => stats.doc_write_ratio as f64,
+        "write_count" => stats.write_count as f64,
+        "read_count" => stats.read_count as f64,
+        "bash_count" => stats.bash_count as f64,
+        _ => 0.0,
     }
-    if stats.read_ratio > 0.7 {
-        score += 0.30;
-    } else if stats.read_ratio > 0.4 {
-        score += 0.20;
-    }
-    if stats.has_doc_reads {
-        score += 0.20;
-    }
-    if stats.total_tool_calls > 3 {
-        score += 0.10;
-    }
-    if stats.unique_file_count > 4 {
-        score += 0.10;
-    }
-    if stats.tool_counts.contains_key("LS") {
-        score += 0.10;
-    }
-    if stats.tool_counts.contains_key("Glob") {
-        score += 0.10;
-    }
-    if stats.tool_counts.contains_key("Grep") {
-        score += 0.10;
-    }
-    if stats.tool_counts.contains_key("Agent") {
-        score += 0.10;
-    }
-
-    // Penalties
-    if stats.write_ratio > 0.5 {
-        score -= 0.30;
-    }
-    if stats.has_build_commands {
-        score -= 0.20;
-    }
-    if stats.has_test_commands {
-        score -= 0.10;
-    }
-    // Searching code without doc reads = review, not context loading
-    if stats.tool_counts.contains_key("Grep")
-        && stats.tool_counts.contains_key("Glob")
-        && stats.write_ratio == 0.0
-        && !stats.has_doc_reads
-    {
-        score -= 0.10;
-    }
-    // Heavy bash = active execution, not passive context gathering
-    if stats.bash_ratio > 0.3 {
-        score -= 0.20;
-    }
-
-    score.clamp(0.0, 1.0)
 }
 
-fn score_generation(stats: &ToolStats) -> f32 {
-    let mut score = 0.0_f32;
-
-    if stats.write_ratio > 0.6 {
-        score += 0.40;
+/// Map a string field name to the corresponding boolean value from `ToolStats`.
+fn get_bool_field(stats: &ToolStats, field: &str) -> bool {
+    match field {
+        "has_test_commands" => stats.has_test_commands,
+        "has_build_commands" => stats.has_build_commands,
+        "has_doc_reads" => stats.has_doc_reads,
+        "has_doc_writes" => stats.has_doc_writes,
+        "has_test_file_refs" => stats.has_test_file_refs,
+        "has_task_management_commands" => stats.has_task_management_commands,
+        "has_errors" => stats.has_errors,
+        _ => false,
     }
-    if stats.total_lines_changed > 50 {
-        score += 0.20;
-    }
-    if stats.bash_ratio < 0.1 {
-        score += 0.15;
-    }
-    if stats.total_tool_calls > 2 {
-        score += 0.10;
-    }
-    if stats.tool_counts.contains_key("Write") {
-        score += 0.20;
-    }
-    if stats.has_test_file_refs {
-        score += 0.10;
-    }
-
-    // Penalties
-    if stats.has_test_commands {
-        score -= 0.15;
-    }
-    if stats.has_build_commands {
-        score -= 0.10;
-    }
-    if stats.read_ratio > 0.8 {
-        score -= 0.20;
-    }
-    if stats.has_errors {
-        score -= 0.15;
-    }
-    if stats.doc_write_ratio > 0.8 {
-        score -= 0.10; // high doc_write_ratio signals documentation, not generation
-    }
-
-    score.clamp(0.0, 1.0)
 }
 
-fn score_iteration(stats: &ToolStats) -> f32 {
-    let mut score = 0.0_f32;
+// ── Condition evaluation ──────────────────────────────────────────────────────
 
-    let edit_count = stats.tool_counts.get("Edit").copied().unwrap_or(0)
-        + stats.tool_counts.get("MultiEdit").copied().unwrap_or(0);
-
-    if edit_count > 0 {
-        score += 0.30;
+fn compare_op(field_value: f64, op: &CompareOp, threshold: f64) -> bool {
+    match op {
+        CompareOp::Gt => field_value > threshold,
+        CompareOp::Gte => field_value >= threshold,
+        CompareOp::Lt => field_value < threshold,
+        CompareOp::Lte => field_value <= threshold,
+        CompareOp::Eq => (field_value - threshold).abs() < f64::EPSILON,
     }
-    if stats.has_test_commands {
-        score += 0.25;
-    }
-    if stats.write_ratio > 0.2 && stats.write_ratio < 0.7 {
-        score += 0.20;
-    }
-    if stats.has_build_commands {
-        score += 0.15;
-    }
-    if stats.total_tool_calls > 4 {
-        score += 0.10;
-    }
-
-    // Penalties
-    if stats.write_ratio < 0.1 {
-        score -= 0.20;
-    }
-    if stats.total_tool_calls < 2 {
-        score -= 0.15;
-    }
-    if stats.doc_write_ratio > 0.8 {
-        score -= 0.10; // high doc_write_ratio signals documentation, not iteration
-    }
-
-    score.clamp(0.0, 1.0)
 }
 
-fn score_debugging(stats: &ToolStats) -> f32 {
-    let mut score = 0.0_f32;
-
-    if stats.has_test_commands {
-        score += 0.30;
-    }
-    if stats.bash_ratio > 0.3 {
-        score += 0.25;
-    }
-    if stats.read_ratio > 0.5 {
-        score += 0.15;
-    }
-    if stats.write_ratio < 0.3 {
-        score += 0.10;
-    }
-    if stats.has_errors {
-        score += 0.20;
-    }
-
-    // Strong signal: many bash + few writes = running to inspect, not building
-    let bash_count = stats.tool_counts.get("Bash").copied().unwrap_or(0);
-    if bash_count > 2 && stats.write_ratio < 0.2 {
-        score += 0.25;
-    }
-
-    // Penalty: high write ratio means fixing (iteration), not debugging
-    if stats.write_ratio > 0.6 {
-        score -= 0.30;
-    }
-    // Pure bash with no test commands and no errors = exploration, not debugging
-    if stats.bash_ratio > 0.4 && !stats.has_test_commands && !stats.has_errors {
-        score -= 0.15;
-    }
-    // Doc writing is not debugging
-    if stats.has_doc_writes {
-        score -= 0.15;
-    }
-
-    score.clamp(0.0, 1.0)
-}
-
-fn score_testing(stats: &ToolStats) -> f32 {
-    let mut score = 0.0_f32;
-
-    if stats.has_test_commands {
-        score += 0.35;
-    }
-    if stats.has_test_file_refs {
-        score += 0.30;
-    }
-    if stats.bash_ratio > 0.3 {
-        score += 0.15;
-    }
-    if stats.has_build_commands {
-        score += 0.10;
-    }
-    // Penalty: pure test runs without writes are more likely debugging
-    if stats.write_ratio < 0.1 {
-        score -= 0.15;
-    }
-
-    score.max(0.0)
-}
-
-fn score_exploration(stats: &ToolStats) -> f32 {
-    let mut score = 0.0_f32;
-
-    if stats.bash_ratio > 0.2 {
-        score += 0.25;
-    }
-    // Extra bonus for very high bash with no debugging indicators = curiosity-driven
-    if stats.bash_ratio > 0.4 && !stats.has_test_commands && !stats.has_errors {
-        score += 0.15;
-    }
-    if stats.read_ratio > 0.4 {
-        score += 0.20;
-    }
-    if stats.write_ratio < 0.2 {
-        score += 0.20;
-    }
-    if stats.unique_file_count > 5 {
-        score += 0.15;
-    }
-    if stats.tool_counts.contains_key("Grep") {
-        score += 0.15;
-    }
-    if stats.tool_counts.contains_key("Glob") {
-        score += 0.10;
-    }
-    if stats.total_tool_calls < 8 {
-        score += 0.10;
-    }
-
-    // Penalties: structured doc reading = context_loading, not exploration
-    if stats.has_doc_reads {
-        score -= 0.20;
-    }
-    // Doc writing is not exploration
-    if stats.has_doc_writes {
-        score -= 0.15;
-    }
-    // Heavy search with zero writes and low bash = code review, not exploration
-    if stats.write_ratio == 0.0
-        && stats.bash_ratio < 0.1
-        && stats.tool_counts.contains_key("Grep")
-        && stats.tool_counts.contains_key("Glob")
-    {
-        score -= 0.15;
-    }
-    if stats.write_ratio == 0.0 && stats.read_ratio > 0.4 {
-        score -= 0.10;
-    }
-    if stats.write_ratio > 0.4 {
-        score -= 0.20;
-    }
-
-    score.clamp(0.0, 1.0)
-}
-
-fn score_documentation(stats: &ToolStats) -> f32 {
-    let mut score = 0.0_f32;
-
-    if stats.has_doc_writes {
-        // Graduated bonus based on purity of write activity toward doc files.
-        if stats.doc_write_ratio >= 1.0 {
-            score += 0.65; // ALL writes are to doc files
-        } else if stats.doc_write_ratio >= 0.5 {
-            score += 0.50; // majority of writes are to doc files
-        } else {
-            score += 0.30; // minority of writes are to doc files
+fn evaluate_condition(stats: &ToolStats, condition: &Condition) -> bool {
+    match condition {
+        Condition::Threshold { field, op, value } => {
+            let field_value = get_stats_field(stats, field);
+            compare_op(field_value, op, *value)
         }
-        // Writing docs with any write activity is a strong confirmation
-        if stats.write_ratio > 0.0 {
-            score += 0.30;
+        Condition::BoolField { field, expected } => get_bool_field(stats, field) == *expected,
+        Condition::ToolPresent { tool } => stats.tool_counts.contains_key(tool.as_str()),
+        Condition::ToolCountThreshold { tool, op, value } => {
+            let count = stats.tool_counts.get(tool.as_str()).copied().unwrap_or(0);
+            compare_op(count as f64, op, *value as f64)
+        }
+        Condition::CompoundAll { all } => all.iter().all(|c| evaluate_condition(stats, c)),
+        Condition::CompoundAny { any } => any.iter().any(|c| evaluate_condition(stats, c)),
+        Condition::CompoundNone { none } => !none.iter().any(|c| evaluate_condition(stats, c)),
+        // DocWriteRatioTier is handled as a special weight-producing case in evaluate_category.
+        // Returning false here means the standard `rule.weight` path (which is 0.0) is skipped;
+        // the tier weight is applied directly in evaluate_category instead.
+        Condition::DocWriteRatioTier { .. } => false,
+        Condition::SearchRatioThreshold { op, value } => {
+            let search_count = stats.tool_counts.get("Grep").copied().unwrap_or(0)
+                + stats.tool_counts.get("Glob").copied().unwrap_or(0);
+            let ratio = search_count as f64 / stats.total_tool_calls.max(1) as f64;
+            compare_op(ratio, op, *value)
+        }
+        Condition::ToolPairCountThreshold {
+            tool_a,
+            tool_b,
+            op,
+            value,
+        } => {
+            let count = stats.tool_counts.get(tool_a.as_str()).copied().unwrap_or(0)
+                + stats.tool_counts.get(tool_b.as_str()).copied().unwrap_or(0);
+            compare_op(count as f64, op, *value as f64)
         }
     }
-    if stats.has_doc_reads {
-        score += 0.20;
-    }
-    if stats.bash_ratio < 0.1 {
-        score += 0.10;
-    }
-    if stats.write_ratio > 0.4 {
-        score += 0.15;
-    }
-
-    // Penalties
-    if stats.has_test_commands {
-        score -= 0.20;
-    }
-    if stats.has_build_commands {
-        score -= 0.20;
-    }
-
-    score.clamp(0.0, 1.0)
 }
 
-fn score_code_review(stats: &ToolStats) -> f32 {
-    let mut score = 0.0_f32;
+// ── Per-category scoring ──────────────────────────────────────────────────────
 
-    if stats.write_ratio < 0.1 {
-        score += 0.30;
-    }
-    if stats.read_ratio > 0.7 {
-        score += 0.25;
-    }
-    if stats.tool_counts.contains_key("Grep") {
-        score += 0.20;
-    }
-    if stats.total_tool_calls > 5 {
-        score += 0.10;
-    }
-    if stats.unique_file_count > 3 {
-        score += 0.10;
-    }
-    // Code review rarely involves bash
-    if stats.bash_ratio < 0.1 {
-        score += 0.10;
-    }
+/// Evaluate all scoring rules for a category and return a raw score in [0.0, 1.0].
+fn evaluate_category(stats: &ToolStats, category_config: &CategoryConfig) -> f32 {
+    let mut score = 0.0_f64;
 
-    // Zero writes with sustained activity = review pattern
-    if stats.write_ratio == 0.0 && stats.total_tool_calls > 5 {
-        score += 0.15;
-    }
-    // High search density (Grep+Glob relative to total calls)
-    let search_count = *stats.tool_counts.get("Grep").unwrap_or(&0)
-        + *stats.tool_counts.get("Glob").unwrap_or(&0);
-    let search_ratio = search_count as f32 / stats.total_tool_calls.max(1) as f32;
-    if search_ratio > 0.3 {
-        score += 0.10;
-    }
-    // Reading source code, not docs = code review
-    if !stats.has_doc_reads && stats.read_ratio > 0.3 {
-        score += 0.10;
+    for rule in &category_config.rules {
+        match &rule.condition {
+            Condition::DocWriteRatioTier {
+                weight_all,
+                weight_majority,
+                weight_minority,
+            } => {
+                // Only fires when has_doc_writes is true.
+                if stats.has_doc_writes {
+                    let tier_weight = if stats.doc_write_ratio >= 1.0 {
+                        *weight_all
+                    } else if stats.doc_write_ratio >= 0.5 {
+                        *weight_majority
+                    } else {
+                        *weight_minority
+                    };
+                    score += tier_weight;
+                }
+                // rule.weight is 0.0 for this variant (unused); skip standard path.
+            }
+            _ => {
+                if evaluate_condition(stats, &rule.condition) {
+                    score += rule.weight;
+                }
+            }
+        }
     }
 
-    // Penalty: any writes disqualify heavy code review signal
-    if stats.write_ratio > 0.3 {
-        score -= 0.25;
-    }
-    if stats.has_test_commands {
-        score -= 0.15;
-    }
-    // High bash = running commands, not reviewing code
-    if stats.bash_ratio > 0.3 {
-        score -= 0.25;
-    }
-    if stats.bash_ratio >= 0.5 {
-        score -= 0.30;
-    }
-    // Doc reads = context_loading signal, not code review
-    if stats.has_doc_reads {
-        score -= 0.20;
-    }
-
-    score.clamp(0.0, 1.0)
-}
-
-fn score_planning(stats: &ToolStats) -> f32 {
-    let mut score = 0.0_f32;
-
-    // Primary signal: task management bash commands are a very strong positive indicator.
-    // Score is intentionally high (0.70) to beat exploration, which also scores from bash_ratio.
-    if stats.has_task_management_commands {
-        score += 0.70;
-    }
-    if stats.bash_ratio > 0.5 {
-        score += 0.15;
-    }
-    if stats.write_ratio == 0.0 {
-        score += 0.10;
-    }
-
-    // Penalties: code-related signals disqualify planning
-    if stats.has_test_commands {
-        score -= 0.30;
-    }
-    if stats.has_build_commands {
-        score -= 0.30;
-    }
-    if stats.write_ratio > 0.2 {
-        score -= 0.25;
-    }
-    if stats.has_errors {
-        score -= 0.20;
-    }
-    if stats.read_ratio > 0.5 {
-        score -= 0.15;
-    }
-
-    score.clamp(0.0, 1.0)
+    score.clamp(0.0, 1.0) as f32
 }
 
 // ── Confidence formula ────────────────────────────────────────────────────────
 
-fn scale_factor(event_count: u32) -> f32 {
-    match event_count {
-        0 => 0.0,
-        1 => 0.4,
-        2 => 0.55,
-        3 => 0.65,
-        4 => 0.75,
-        5..=7 => 0.85,
-        8..=12 => 0.92,
-        _ => 1.0,
+fn scale_factor_from_config(event_count: u32, config: &ClassifierConfig) -> f64 {
+    for entry in &config.global.scale_factors {
+        let in_range = event_count >= entry.min_events
+            && match entry.max_events {
+                Some(max) => event_count <= max,
+                None => true,
+            };
+        if in_range {
+            return entry.factor;
+        }
     }
+    // Fallback: open-ended last entry or 1.0
+    1.0
 }
 
-fn compute_confidence(winner_score: f32, runner_up_score: f32, event_count: u32) -> f32 {
-    let scale = scale_factor(event_count);
-    let gap = winner_score - runner_up_score;
-    let signal_strength = (winner_score * 0.8 + gap * 0.2).clamp(0.0, 1.0);
-    (scale * signal_strength).clamp(0.0, 1.0)
+fn compute_confidence_with_config(
+    winner_score: f32,
+    runner_up_score: f32,
+    event_count: u32,
+    config: &ClassifierConfig,
+) -> f32 {
+    let scale = scale_factor_from_config(event_count, config);
+    let gap = (winner_score - runner_up_score) as f64;
+    let signal_strength = (winner_score as f64
+        * config.global.signal_strength_winner_weight
+        + gap * config.global.signal_strength_gap_weight)
+        .clamp(0.0, 1.0);
+    (scale * signal_strength).clamp(0.0, 1.0) as f32
 }
 
 // ── Evidence generation ───────────────────────────────────────────────────────
@@ -537,21 +274,23 @@ fn generate_evidence(stats: &ToolStats, winning_category: &str, confidence: f32)
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Run the heuristic classifier against a set of tool statistics and return a
-/// [`ClassificationResult`].  Confidence below 0.60 maps to the `unclassified`
-/// category; the actual winner is preserved as the runner-up so the signal is
-/// not lost.
-pub fn classify(stats: &ToolStats) -> ClassificationResult {
+/// Run the heuristic classifier against a set of tool statistics using the
+/// provided [`ClassifierConfig`] for all scoring weights and thresholds.
+///
+/// Confidence below `config.global.confidence_threshold` maps to the
+/// `unclassified` category; the actual winner is preserved as the runner-up
+/// so the signal is not lost.
+pub fn classify_with_config(stats: &ToolStats, config: &ClassifierConfig) -> ClassificationResult {
     // Special case: zero tool calls means no tools were invoked at all.
     // This is a conversational/feedback turn — the engineer gave text input and
     // Claude responded with text only.  The normal scoring path would produce
     // confidence = 0.0 (because scale_factor(0) == 0.0), always falling below the
-    // 0.6 threshold and yielding "unclassified".  We short-circuit here with a
+    // threshold and yielding "unclassified".  We short-circuit here with a
     // direct "discussion" classification instead.
     if stats.total_tool_calls == 0 {
         return ClassificationResult {
             category: "discussion".to_string(),
-            confidence: 0.7,
+            confidence: config.global.discussion_confidence as f32,
             method: "heuristic".to_string(),
             evidence: "Zero tool calls — conversational/feedback turn".to_string(),
             runner_up_category: None,
@@ -559,18 +298,29 @@ pub fn classify(stats: &ToolStats) -> ClassificationResult {
         };
     }
 
-    // Collect (category_name, raw_score) pairs
-    let mut scores: Vec<(&str, f32)> = vec![
-        ("context_loading", score_context_loading(stats)),
-        ("generation", score_generation(stats)),
-        ("iteration", score_iteration(stats)),
-        ("debugging", score_debugging(stats)),
-        ("testing", score_testing(stats)),
-        ("exploration", score_exploration(stats)),
-        ("documentation", score_documentation(stats)),
-        ("code_review", score_code_review(stats)),
-        ("planning", score_planning(stats)),
+    // Score all categories from the config.
+    // We collect into a Vec to sort; categories not in the config are absent.
+    let category_order = [
+        "context_loading",
+        "generation",
+        "iteration",
+        "debugging",
+        "testing",
+        "exploration",
+        "documentation",
+        "code_review",
+        "planning",
     ];
+
+    let mut scores: Vec<(&str, f32)> = category_order
+        .iter()
+        .filter_map(|&name| {
+            config
+                .categories
+                .get(name)
+                .map(|cat_config| (name, evaluate_category(stats, cat_config)))
+        })
+        .collect();
 
     // Sort descending by score, then alphabetically for stability on ties
     scores.sort_by(|a, b| {
@@ -584,21 +334,26 @@ pub fn classify(stats: &ToolStats) -> ClassificationResult {
 
     // Scale floor for high-signal documentation turns.
     // Short doc-write turns (e.g. Bash×2 + Write×1 for a .md file) are complete,
-    // not under-sampled: the has_doc_writes signal (+0.50) is definitive.
-    // Flooring at scale_factor(5) = 0.85 prevents the raw event count from
-    // burying a strong signal beneath the 0.6 confidence threshold.
+    // not under-sampled: the has_doc_writes signal is definitive.
+    // Flooring at a minimum event count prevents the raw event count from
+    // burying a strong signal beneath the confidence threshold.
     let adjusted_event_count = if winner_cat == "documentation"
         && stats.has_doc_writes
-        && winner_score >= 0.45
+        && winner_score >= config.global.doc_scale_floor_score_threshold as f32
     {
-        stats.total_tool_calls.max(5)
+        stats
+            .total_tool_calls
+            .max(config.global.doc_scale_floor_min_events)
     } else {
         stats.total_tool_calls
     };
 
-    let confidence = compute_confidence(winner_score, runner_up_score, adjusted_event_count);
+    let confidence =
+        compute_confidence_with_config(winner_score, runner_up_score, adjusted_event_count, config);
 
-    let (category, runner_up_category, runner_up_confidence) = if confidence < 0.6 {
+    let threshold = config.global.confidence_threshold as f32;
+
+    let (category, runner_up_category, runner_up_confidence) = if confidence < threshold {
         // Demote winner to runner-up slot so data is preserved
         (
             "unclassified".to_string(),
@@ -623,6 +378,16 @@ pub fn classify(stats: &ToolStats) -> ClassificationResult {
         runner_up_category,
         runner_up_confidence,
     }
+}
+
+/// Run the heuristic classifier against a set of tool statistics and return a
+/// [`ClassificationResult`].  Uses [`ClassifierConfig::default()`] for all
+/// scoring weights and thresholds.
+///
+/// Confidence below 0.60 maps to the `unclassified` category; the actual
+/// winner is preserved as the runner-up so the signal is not lost.
+pub fn classify(stats: &ToolStats) -> ClassificationResult {
+    classify_with_config(stats, &ClassifierConfig::default())
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
