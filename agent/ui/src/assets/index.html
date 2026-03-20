@@ -184,6 +184,45 @@
   .detail-section { margin-bottom: 20px; }
   .detail-section h3 { font-size: 13px; font-weight: 600; color: #555; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 10px; border-bottom: 1px solid #e0e0e0; padding-bottom: 6px; }
 
+  /* Human classification */
+  .human-label-select {
+    font-size: 12px;
+    padding: 2px 4px;
+    border: 1px solid #d1d5db;
+    border-radius: 4px;
+    background: #fff;
+    color: #1a1a1a;
+    cursor: pointer;
+    max-width: 140px;
+  }
+
+  .human-label-select:focus {
+    outline: 2px solid #2563eb;
+    outline-offset: 1px;
+  }
+
+  tr.disagreement td {
+    background: #fffbeb;
+  }
+
+  tr.disagreement:hover td {
+    background: #fef3c7;
+  }
+
+  .disagreement-icon {
+    display: inline-block;
+    margin-left: 4px;
+    font-size: 11px;
+    color: #92400e;
+    vertical-align: middle;
+  }
+
+  .human-label-select.saved-flash {
+    border-color: #16a34a;
+    box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.25);
+    transition: border-color 0.1s, box-shadow 0.1s;
+  }
+
   /* Loading / error */
   .loading { color: #888; padding: 24px; text-align: center; }
   .error-msg { color: #b91c1c; padding: 12px; background: #fef2f2; border-radius: 6px; font-size: 13px; }
@@ -224,7 +263,8 @@ const state = {
   selectedTurn: null,       // full turn object
   fileRefs: null,           // file refs for selected turn
   stats: null,              // overview stats
-  categories: null,         // category stats
+  categories: null,         // category stats (for summary view)
+  allCategories: null,      // all categories from /api/categories (for human classification)
 };
 
 // ── Navigation ─────────────────────────────────────────────────────────────────
@@ -270,13 +310,31 @@ function render() {
 
 // ── API helpers ───────────────────────────────────────────────────────────────
 
-async function apiFetch(path) {
-  const resp = await fetch(path);
+async function apiFetch(path, options) {
+  const resp = await fetch(path, options);
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({ error: resp.statusText }));
     throw new Error(body.error || resp.statusText);
   }
   return resp.json();
+}
+
+async function apiPost(path, body) {
+  return apiFetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+async function loadAllCategories() {
+  if (state.allCategories) return;
+  try {
+    const data = await apiFetch('/api/categories');
+    state.allCategories = data.categories || data || [];
+  } catch (err) {
+    state.allCategories = [];
+  }
 }
 
 function showLoading(el) {
@@ -383,6 +441,20 @@ async function loadSessionAndNavigate(id) {
 
 // ── Turn timeline view ────────────────────────────────────────────────────────
 
+function buildHumanLabelSelect(turnId, humanCatId) {
+  const cats = state.allCategories || [];
+  const options = cats.map(c => {
+    const selected = humanCatId === c.id ? ' selected' : '';
+    return `<option value="${escHtml(c.id)}"${selected}>${escHtml(c.label)}</option>`;
+  }).join('');
+  return `<select
+    class="human-label-select"
+    data-turn-id="${escHtml(turnId)}"
+    aria-label="Human classification for turn"
+    title="Set human classification"
+  ><option value="">—</option>${options}</select>`;
+}
+
 function renderTurns(app) {
   const session = state.selectedSession;
   const turns = state.turns || [];
@@ -396,16 +468,29 @@ function renderTurns(app) {
     const files = t.tool_stats?.unique_file_count ?? 0;
     const dur = t.duration_ms != null ? `${(t.duration_ms / 1000).toFixed(1)}s` : '—';
     const statusBadge = turnStatusBadge(t.status || 'active');
-    return `<tr class="clickable" data-turn-id="${escHtml(t.id)}">
+
+    const humanCatId = t.human_classification?.category_id || '';
+    const heuristicCatId = cls?.category_id || '';
+    const hasDisagreement = humanCatId && heuristicCatId && humanCatId !== heuristicCatId;
+    const disagreementIcon = hasDisagreement
+      ? `<span class="disagreement-icon" title="Human label differs from heuristic" aria-label="Disagreement with heuristic classification">!</span>`
+      : '';
+
+    const rowClass = hasDisagreement ? 'clickable disagreement' : 'clickable';
+
+    return `<tr class="${rowClass}" data-turn-id="${escHtml(t.id)}">
       <td>${t.ordinal}</td>
       <td>${badge}</td>
       <td>${confidence}</td>
+      <td>${buildHumanLabelSelect(t.id, humanCatId)}${disagreementIcon}</td>
       <td>${tools} calls${writes ? ' · ' + escHtml(writes) : ''}</td>
       <td>${files} files</td>
       <td>${escHtml(dur)}</td>
       <td>${statusBadge}</td>
     </tr>`;
   }).join('');
+
+  const colSpan = 8;
 
   app.innerHTML = `
     <div class="breadcrumb">
@@ -423,18 +508,67 @@ function renderTurns(app) {
       <h2>Turns (${turns.length})</h2>
       <table>
         <thead><tr>
-          <th>#</th><th>Classification</th><th>Confidence</th><th>Tools</th><th>Files</th><th>Duration</th><th>Status</th>
+          <th>#</th><th>Classification</th><th>Confidence</th><th>Human Label</th><th>Tools</th><th>Files</th><th>Duration</th><th>Status</th>
         </tr></thead>
-        <tbody>${rows || '<tr><td colspan="7" style="text-align:center;color:#888;padding:24px">No turns</td></tr>'}</tbody>
+        <tbody>${rows || `<tr><td colspan="${colSpan}" style="text-align:center;color:#888;padding:24px">No turns</td></tr>`}</tbody>
       </table>
     </div>`;
 
   app.querySelector('#bc-sessions').addEventListener('click', () => navigate('sessions'));
 
+  // Row click — but not when clicking the select itself
   app.querySelectorAll('tr[data-turn-id]').forEach(row => {
-    row.addEventListener('click', async () => {
+    row.addEventListener('click', async e => {
+      if (e.target.closest('select')) return;
       const id = row.dataset.turnId;
       await loadTurnDetail(id);
+    });
+  });
+
+  // Human label dropdown change
+  app.querySelectorAll('.human-label-select').forEach(sel => {
+    sel.addEventListener('change', async e => {
+      e.stopPropagation();
+      const turnId = sel.dataset.turnId;
+      const categoryId = sel.value;
+      try {
+        const payload = categoryId ? { category_id: categoryId } : { category_id: null };
+        await apiPost(`/api/turns/${turnId}/classification`, payload);
+        // Update local state
+        const turn = (state.turns || []).find(t => t.id === turnId);
+        if (turn) {
+          if (categoryId) {
+            turn.human_classification = { ...(turn.human_classification || {}), category_id: categoryId };
+          } else {
+            turn.human_classification = null;
+          }
+          // Update disagreement highlight on the row
+          const row = sel.closest('tr');
+          if (row) {
+            const heuristicCatId = turn.classification?.category_id || '';
+            const hasDisagreement = categoryId && heuristicCatId && categoryId !== heuristicCatId;
+            row.classList.toggle('disagreement', hasDisagreement);
+            // Update/remove disagreement icon
+            const existingIcon = row.querySelector('.disagreement-icon');
+            if (hasDisagreement && !existingIcon) {
+              const td = sel.closest('td');
+              td.insertAdjacentHTML('beforeend',
+                `<span class="disagreement-icon" title="Human label differs from heuristic" aria-label="Disagreement with heuristic classification">!</span>`
+              );
+            } else if (!hasDisagreement && existingIcon) {
+              existingIcon.remove();
+            }
+          }
+        }
+        // Flash green feedback
+        sel.classList.add('saved-flash');
+        setTimeout(() => sel.classList.remove('saved-flash'), 1200);
+      } catch (err) {
+        // Revert select to prior value on error
+        const turn = (state.turns || []).find(t => t.id === turnId);
+        sel.value = turn?.human_classification?.category_id || '';
+        alert(`Failed to save: ${err.message}`);
+      }
     });
   });
 }
@@ -719,7 +853,7 @@ function escHtml(str) {
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
 
-render();
+loadAllCategories().then(() => render());
 </script>
 </body>
 </html>
