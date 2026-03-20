@@ -1,20 +1,79 @@
+# Quarterdeck Heuristic Classifier — Default Configuration
+#
+# This file is the canonical source of truth for all scoring weights and
+# thresholds used by the heuristic classifier.  It is embedded in the binary
+# via include_str! and is also readable/overridable at runtime.
+#
+# To override at runtime:
+#   quarterdeck --classifier-config /path/to/my_classifier.toml
+#   QUARTERDECK_CLASSIFIER_CONFIG=/path/to/my_classifier.toml quarterdeck
+#
+# Format notes:
+#   - All weights are additive deltas applied to a per-category score.
+#   - Positive weight = bonus; negative weight = penalty.
+#   - Raw category scores are clamped to [0.0, 1.0] before confidence
+#     computation.
+#   - Conditions are described below each rule via the `description` field.
+#   - Condition `type` values: threshold, bool_field, tool_present,
+#     tool_count_threshold, compound_all, compound_any, compound_none,
+#     doc_write_ratio_tier, search_ratio_threshold, tool_pair_count_threshold
+
+# ── Global parameters ─────────────────────────────────────────────────────────
+#
+# These affect all categories and the final confidence formula.
+
 [global]
+# Turns with confidence below this value are reported as "unclassified".
+# The raw winner is preserved as the runner-up so the signal is not lost.
+# Range: (0.0, 1.0).  Default: 0.60.
 confidence_threshold = 0.6
+
+# Confidence formula: signal_strength = winner_score * winner_weight
+#                                     + gap * gap_weight
+# where gap = winner_score - runner_up_score.
+# The two weights must sum to 1.0.
 signal_strength_winner_weight = 0.8
 signal_strength_gap_weight = 0.2
+
+# Fixed confidence value returned for the "discussion" fast-path.
+# This path fires when total_tool_calls == 0 (purely conversational turn).
+# The normal scoring/confidence formula is bypassed entirely in that case.
+# Default: 0.7.
 discussion_confidence = 0.7
+
+# Documentation scale floor:
+# If the winning category is "documentation", has_doc_writes is true, and
+# the raw score is >= doc_scale_floor_score_threshold, the event count used
+# for scale-factor lookup is floored at doc_scale_floor_min_events.
+# This prevents short-but-definitive doc turns (e.g. Write×2 + Read×1) from
+# falling below the confidence threshold solely because of low event count.
 doc_scale_floor_score_threshold = 0.45
 doc_scale_floor_min_events = 5
+
+# ── Scale factor table ────────────────────────────────────────────────────────
+#
+# The confidence formula multiplies signal_strength by a scale factor derived
+# from the total number of tool calls in the turn.
+#
+# Rationale: a single tool call provides weaker evidence than 15 tool calls.
+# Short turns are penalised with a lower scale factor; turns with 13+ calls
+# receive the maximum factor of 1.0.
+#
+# Ranges are checked in order; the first matching entry wins.
+# The last entry should have no max_events (open-ended) to cover large turns.
+#
+# Tuning: increase a factor to trust short turns more; decrease to require
+# more activity before high-confidence classification.
 
 [[global.scale_factors]]
 min_events = 0
 max_events = 0
-factor = 0.0
+factor = 0.0   # Zero tool calls → always discussion (fast-path above)
 
 [[global.scale_factors]]
 min_events = 1
 max_events = 1
-factor = 0.4
+factor = 0.4   # Single tool call: very weak signal
 
 [[global.scale_factors]]
 min_events = 2
@@ -43,13 +102,65 @@ factor = 0.92
 
 [[global.scale_factors]]
 min_events = 13
-factor = 1.0
+# no max_events — open-ended
+factor = 1.0   # 13+ tool calls: full confidence weight
+
+
+# ── Categories ────────────────────────────────────────────────────────────────
+#
+# Each category is a list of scoring rules.  The classifier evaluates all rules
+# for every category and sums the weights of rules whose conditions are true.
+# The category with the highest raw score becomes the winner.
+#
+# Rule anatomy:
+#   [[categories.<name>.rules]]
+#   weight      = <f64>   # points added when condition fires
+#   description = "..."   # human-readable rationale
+#   [categories.<name>.rules.condition]
+#   type = "<condition_type>"
+#   ... condition-specific fields ...
+#
+# Condition types:
+#   threshold              — numeric ToolStats field op value
+#   bool_field             — boolean ToolStats field == expected
+#   tool_present           — tool appears at least once in tool_counts
+#   tool_count_threshold   — tool count op value
+#   compound_all           — all sub-conditions true (AND)
+#   compound_any           — any sub-condition true (OR)
+#   compound_none          — no sub-condition true (NOT ANY)
+#   doc_write_ratio_tier   — tiered bonus based on doc_write_ratio (see docs)
+#   search_ratio_threshold — (Grep+Glob)/total_tool_calls op value
+#   tool_pair_count_threshold — (tool_a + tool_b) count op value
+#
+# Numeric ToolStats fields available in `threshold`:
+#   write_ratio, read_ratio, bash_ratio, total_tool_calls, unique_file_count,
+#   total_lines_changed, doc_write_ratio, write_count, read_count, bash_count
+#
+# Boolean ToolStats fields available in `bool_field`:
+#   has_test_commands, has_build_commands, has_doc_reads, has_doc_writes,
+#   has_test_file_refs, has_task_management_commands, has_errors
+#
+# Comparison operators (op values): gt, gte, lt, lte, eq
+
+
+# ── documentation ─────────────────────────────────────────────────────────────
+#
+# Fires on turns where the primary activity is writing or editing documentation
+# files (*.md, *.txt, README*, etc.).  The graduated doc_write_ratio_tier
+# bonus is the dominant signal: if all writes go to doc files (+0.65), the
+# category wins convincingly even for short turns.  Generation and iteration
+# are suppressed via penalties when doc writes are detected.
 
 [[categories.documentation.rules]]
 weight = 0.0
 description = "Graduated bonus based on the fraction of writes going to doc files (all=0.65, majority=0.50, minority=0.30)"
 
 [categories.documentation.rules.condition]
+# DocWriteRatioTier fires only when has_doc_writes is true.
+# Three tiers:
+#   doc_write_ratio >= 1.0 (all writes are doc files)  → weight_all
+#   doc_write_ratio >= 0.5 (majority are doc files)    → weight_majority
+#   doc_write_ratio >  0.0 (minority are doc files)    → weight_minority
 type = "doc_write_ratio_tier"
 weight_all = 0.65
 weight_majority = 0.5
@@ -120,6 +231,14 @@ type = "bool_field"
 field = "has_build_commands"
 expected = true
 
+
+# ── testing ───────────────────────────────────────────────────────────────────
+#
+# Fires on turns where the engineer is running tests against existing or new
+# code.  Key differentiator from debugging: test file references (writing test
+# code) combined with test commands.  Differs from iteration: testing allows
+# higher bash ratio because of repeated test runs.
+
 [[categories.testing.rules]]
 weight = 0.35
 description = "Test commands run: primary testing signal"
@@ -166,6 +285,14 @@ type = "threshold"
 field = "write_ratio"
 op = "lt"
 value = 0.1
+
+
+# ── planning ──────────────────────────────────────────────────────────────────
+#
+# Fires on turns where the engineer is managing tasks, issues, or project
+# backlog via CLI tools (tk, gh issue, etc.).  The has_task_management_commands
+# signal is weighted very high (0.70) to beat exploration's bash bonuses.
+# Build/test commands and errors strongly disqualify this category.
 
 [[categories.planning.rules]]
 weight = 0.7
@@ -242,6 +369,14 @@ type = "threshold"
 field = "read_ratio"
 op = "gt"
 value = 0.5
+
+
+# ── generation ────────────────────────────────────────────────────────────────
+#
+# Fires on turns where the engineer is generating new code or files from
+# scratch.  Primary signals: high write_ratio, Write tool present, many lines
+# changed.  High doc_write_ratio suppresses generation and promotes
+# documentation instead.
 
 [[categories.generation.rules]]
 weight = 0.4
@@ -346,6 +481,15 @@ type = "threshold"
 field = "doc_write_ratio"
 op = "gt"
 value = 0.8
+
+
+# ── code_review ───────────────────────────────────────────────────────────────
+#
+# Fires on turns where the engineer is reading and analysing existing code
+# without modifying it.  Key signals: zero or near-zero write_ratio, Grep
+# tool present, multiple unique files touched.  High search density
+# (Grep+Glob fraction) provides a strong additional signal.
+# Doc reads steer the turn toward context_loading instead.
 
 [[categories.code_review.rules]]
 weight = 0.3
@@ -498,6 +642,14 @@ description = "Doc reads signal context_loading, not code review"
 type = "bool_field"
 field = "has_doc_reads"
 expected = true
+
+
+# ── exploration ───────────────────────────────────────────────────────────────
+#
+# Fires on open-ended investigative turns: Bash-heavy, Grep/Glob present, few
+# or no writes, no test commands.  Differs from context_loading: exploration
+# tends to be Bash-driven rather than Read-driven, and lacks doc reads.
+# Differs from debugging: no test commands, no errors.
 
 [[categories.exploration.rules]]
 weight = 0.25
@@ -662,6 +814,14 @@ field = "write_ratio"
 op = "gt"
 value = 0.4
 
+
+# ── iteration ─────────────────────────────────────────────────────────────────
+#
+# Fires on turns where the engineer is refining existing code: Edit/MultiEdit
+# tool used, moderate write_ratio, build commands present.  Key differentiator
+# from generation: Edit tool rather than Write, build commands rather than
+# fresh file creation.  High doc_write_ratio suppresses iteration.
+
 [[categories.iteration.rules]]
 weight = 0.3
 description = "Edit or MultiEdit used: refining existing code rather than writing from scratch"
@@ -749,6 +909,14 @@ type = "threshold"
 field = "doc_write_ratio"
 op = "gt"
 value = 0.8
+
+
+# ── context_loading ───────────────────────────────────────────────────────────
+#
+# Fires on turns where the engineer is passively gathering context: reading
+# files, browsing directories with LS/Glob, reading documentation.  Low
+# write ratio is essential.  The presence of doc reads (has_doc_reads) is a
+# strong positive signal.  High bash ratio or build/test commands disqualify.
 
 [[categories.context_loading.rules]]
 weight = 0.35
@@ -905,6 +1073,14 @@ field = "bash_ratio"
 op = "gt"
 value = 0.3
 
+
+# ── debugging ─────────────────────────────────────────────────────────────────
+#
+# Fires on turns where the engineer is diagnosing failures: test commands run,
+# errors observed, many Bash invocations with low write ratio.  Differs from
+# testing: debugging lacks test file references and is driven by errors.
+# High write ratio steers toward iteration (fixing, not diagnosing).
+
 [[categories.debugging.rules]]
 weight = 0.3
 description = "Test commands run: actively diagnosing failures"
@@ -1013,4 +1189,3 @@ description = "Doc writing is not debugging"
 type = "bool_field"
 field = "has_doc_writes"
 expected = true
-
