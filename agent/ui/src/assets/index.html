@@ -366,6 +366,9 @@ const state = {
   turnConfidenceFilter: 'all',   // 'all' | 'low' | 'medium' | 'high'
   turnReviewFilter: 'all',       // 'all' | 'unreviewed' | 'reviewed' | 'disagreements'
   turnSortBy: 'time',            // 'time' | 'confidence'
+  // Session review counts cache: { [sessionId]: { reviewed, total } }
+  sessionReviewCounts: {},
+  sessionSortByReview: false,    // when true, sort sessions table by review pct
 };
 
 // ── Navigation ─────────────────────────────────────────────────────────────────
@@ -464,7 +467,20 @@ async function renderSessions(app) {
 }
 
 function buildSessionsHTML(data) {
-  const rows = (data.sessions || []).map(s => {
+  let sessions = data.sessions || [];
+
+  // Sort by review completion percentage if requested
+  if (state.sessionSortByReview) {
+    sessions = sessions.slice().sort((a, b) => {
+      const ra = state.sessionReviewCounts[a.id];
+      const rb = state.sessionReviewCounts[b.id];
+      const pa = ra && ra.total > 0 ? ra.reviewed / ra.total : -1;
+      const pb = rb && rb.total > 0 ? rb.reviewed / rb.total : -1;
+      return pa - pb; // ascending: least reviewed first
+    });
+  }
+
+  const rows = sessions.map(s => {
     const sid = escHtml(s.id.slice(0, 8) + '…');
     const src = escHtml(s.source || '');
     const started = s.started_at ? new Date(s.started_at).toLocaleString() : '—';
@@ -472,6 +488,20 @@ function buildSessionsHTML(data) {
     const dom = s.classification_summary?.dominant_category || 'unclassified';
     const badge = categoryBadge(dom);
     const statusBadge = sessionStatusBadge(s.status || 'active');
+
+    // Review column
+    const rc = state.sessionReviewCounts[s.id];
+    let reviewCell;
+    if (rc) {
+      const needsReview = rc.reviewed === 0 && rc.total > 0;
+      const dot = needsReview
+        ? `<span class="needs-review" aria-label="needs review" title="No turns reviewed yet"></span>`
+        : '';
+      reviewCell = `${rc.reviewed}/${rc.total}${dot}`;
+    } else {
+      reviewCell = `<span style="color:#bbb" title="Open session to load review data">—</span>`;
+    }
+
     return `<tr class="clickable" data-session-id="${escHtml(s.id)}">
       <td><code title="${escHtml(s.id)}">${sid}</code></td>
       <td>${escHtml(src)}</td>
@@ -479,6 +509,7 @@ function buildSessionsHTML(data) {
       <td>${turns}</td>
       <td>${badge}</td>
       <td>${statusBadge}</td>
+      <td>${reviewCell}</td>
     </tr>`;
   }).join('');
 
@@ -490,13 +521,16 @@ function buildSessionsHTML(data) {
       <button id="btn-next" ${state.sessionPage >= totalPages ? 'disabled' : ''}>Next &#8594;</button>
     </div>` : '';
 
+  const reviewSortClass = state.sessionSortByReview ? ' sort-active' : '';
+
   return `<div class="card">
     <h2>Sessions</h2>
     <table>
       <thead><tr>
         <th>ID</th><th>Source</th><th>Started</th><th>Turns</th><th>Classification</th><th>Status</th>
+        <th class="sortable${reviewSortClass}" id="th-reviewed" aria-sort="${state.sessionSortByReview ? 'ascending' : 'none'}" tabindex="0" title="Sort by review completion">Reviewed</th>
       </tr></thead>
-      <tbody>${rows || '<tr><td colspan="6" style="text-align:center;color:#888;padding:24px">No sessions yet</td></tr>'}</tbody>
+      <tbody>${rows || '<tr><td colspan="7" style="text-align:center;color:#888;padding:24px">No sessions yet</td></tr>'}</tbody>
     </table>
     ${paginationHTML}
   </div>`;
@@ -509,6 +543,24 @@ function bindSessionRowClicks(app) {
       await loadSessionAndNavigate(id);
     });
   });
+
+  // Sortable "Reviewed" column header
+  const thReviewed = app.querySelector('#th-reviewed');
+  if (thReviewed) {
+    function toggleReviewSort() {
+      state.sessionSortByReview = !state.sessionSortByReview;
+      // Re-render sessions table in place using cached data
+      if (state.sessions) {
+        app.innerHTML = buildSessionsHTML({ sessions: state.sessions, total: state.sessionTotal });
+        bindSessionRowClicks(app);
+        bindPaginationClicks(app);
+      }
+    }
+    thReviewed.addEventListener('click', toggleReviewSort);
+    thReviewed.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleReviewSort(); }
+    });
+  }
 }
 
 function bindPaginationClicks(app) {
@@ -534,10 +586,18 @@ async function loadSessionAndNavigate(id) {
     ]);
     state.selectedSession = sessionData.session;
     state.turns = turnsData.turns;
+    // Cache review counts for this session
+    cacheSessionReviewCounts(id, turnsData.turns);
     navigate('turns');
   } catch (err) {
     showError(app, err.message);
   }
+}
+
+function cacheSessionReviewCounts(sessionId, turns) {
+  const total = turns.length;
+  const reviewed = turns.filter(t => !!t.human_classification?.category_id).length;
+  state.sessionReviewCounts[sessionId] = { reviewed, total };
 }
 
 // ── Turn timeline view ────────────────────────────────────────────────────────
@@ -644,6 +704,10 @@ function updateReviewProgress() {
   if (textEl) textEl.textContent = `${reviewed} of ${total} reviewed (${pct}%)`;
   if (fillEl) fillEl.style.width = `${pct}%`;
   if (trackEl) trackEl.setAttribute('aria-valuenow', String(reviewed));
+  // Keep session review counts cache in sync
+  if (state.selectedSession) {
+    cacheSessionReviewCounts(state.selectedSession.id, turns);
+  }
 }
 
 function buildHumanLabelSelect(turnId, humanCatId) {
