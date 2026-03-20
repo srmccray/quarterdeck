@@ -1291,3 +1291,401 @@ mod tests {
         );
     }
 }
+
+// ── Config-override integration tests ─────────────────────────────────────────
+//
+// These tests verify that classify_with_config() respects custom ClassifierConfig
+// values and that changes to weights/thresholds produce the expected shift in
+// classification output.  Each test builds a modified config from the default
+// using programmatic mutation, then calls classify_with_config() directly.
+
+#[cfg(test)]
+mod config_override_tests {
+    use std::collections::HashMap;
+
+    use crate::classifier::classify_with_config;
+    use crate::classifier_config::{CategoryConfig, ClassifierConfig, CompareOp, Condition, ScoringRule};
+    use crate::types::ToolStats;
+
+    fn base_stats() -> ToolStats {
+        ToolStats::default()
+    }
+
+    /// Canonical high-write-ratio stats that classify as "generation" under the
+    /// default config.  Used as the shared fixture for several override tests.
+    fn generation_stats() -> ToolStats {
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Write".to_string(), 8u32);
+        tool_counts.insert("Read".to_string(), 2u32);
+        ToolStats {
+            total_tool_calls: 10,
+            read_count: 2,
+            write_count: 8,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.80,
+            read_ratio: 0.20,
+            bash_ratio: 0.0,
+            unique_file_count: 5,
+            total_lines_changed: 150,
+            ..base_stats()
+        }
+    }
+
+    // ── Test 1 ────────────────────────────────────────────────────────────────
+    // Override: zero out the generation write_ratio bonus.
+    // A high-write turn should no longer dominate as generation because the
+    // primary 0.40 bonus is gone.  The winner may shift to another category.
+    #[test]
+    fn test_override_generation_write_ratio_bonus_to_zero_reduces_generation_dominance() {
+        let stats = generation_stats();
+
+        // Confirm the default classifies as generation first.
+        let default_result = classify_with_config(&stats, &ClassifierConfig::default());
+        assert_eq!(
+            default_result.category, "generation",
+            "fixture must classify as generation under defaults, got: {} ({:.2})",
+            default_result.category, default_result.confidence
+        );
+
+        // Build a config where generation's write_ratio > 0.6 bonus is 0.0.
+        let mut config = ClassifierConfig::default();
+        let gen_rules = config.categories.get_mut("generation").unwrap();
+        for rule in &mut gen_rules.rules {
+            if let Condition::Threshold { field, op: CompareOp::Gt, value } = &rule.condition {
+                if field == "write_ratio" && (*value - 0.6).abs() < f64::EPSILON {
+                    rule.weight = 0.0;
+                }
+            }
+        }
+
+        let result = classify_with_config(&stats, &config);
+        // After zeroing the primary bonus, generation confidence should drop.
+        // Either the category changes OR the confidence drops meaningfully.
+        let dropped_enough = result.category != "generation"
+            || result.confidence < default_result.confidence - 0.05;
+        assert!(
+            dropped_enough,
+            "zeroing generation write_ratio bonus must reduce confidence or change category; \
+             was category={} conf={:.2}, now category={} conf={:.2}",
+            default_result.category, default_result.confidence,
+            result.category, result.confidence
+        );
+    }
+
+    // ── Test 2 ────────────────────────────────────────────────────────────────
+    // Override: set confidence_threshold to 0.0.
+    // Nothing should be demoted to "unclassified" — even single-event turns.
+    #[test]
+    fn test_override_confidence_threshold_zero_nothing_is_unclassified() {
+        let mut config = ClassifierConfig::default();
+        config.global.confidence_threshold = 0.0;
+
+        // Minimal single-event turn that normally falls below threshold.
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Read".to_string(), 1u32);
+        let stats = ToolStats {
+            total_tool_calls: 1,
+            read_count: 1,
+            write_count: 0,
+            bash_count: 0,
+            tool_counts,
+            write_ratio: 0.0,
+            read_ratio: 1.0,
+            bash_ratio: 0.0,
+            unique_file_count: 1,
+            ..base_stats()
+        };
+
+        // Under defaults this is unclassified.
+        let default_result = classify_with_config(&stats, &ClassifierConfig::default());
+        assert_eq!(
+            default_result.category, "unclassified",
+            "fixture must be unclassified under defaults"
+        );
+
+        // With threshold=0.0 every turn has a winner.
+        let result = classify_with_config(&stats, &config);
+        assert_ne!(
+            result.category, "unclassified",
+            "threshold=0.0 must never demote to unclassified, got: {} ({:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // ── Test 3 ────────────────────────────────────────────────────────────────
+    // Override: set confidence_threshold to 1.0.
+    // Every turn is demoted to "unclassified" because no confidence can ever
+    // reach exactly 1.0 (scale factors cap at 1.0 but signal strength is < 1.0
+    // for any realistic turn).
+    #[test]
+    fn test_override_confidence_threshold_one_everything_is_unclassified() {
+        let mut config = ClassifierConfig::default();
+        config.global.confidence_threshold = 1.0;
+
+        // Use a strong generation fixture that normally has high confidence.
+        let stats = generation_stats();
+        let default_result = classify_with_config(&stats, &ClassifierConfig::default());
+        assert_eq!(
+            default_result.category, "generation",
+            "fixture must be generation under defaults"
+        );
+        assert!(
+            default_result.confidence >= 0.60,
+            "fixture confidence must be >= 0.60, got {:.2}",
+            default_result.confidence
+        );
+
+        let result = classify_with_config(&stats, &config);
+        assert_eq!(
+            result.category, "unclassified",
+            "threshold=1.0 must demote everything to unclassified, got: {} ({:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // ── Test 4 ────────────────────────────────────────────────────────────────
+    // Override: add a massive bonus to "testing" so it wins for an otherwise
+    // ambiguous turn (moderate write ratio, no test signals).
+    #[test]
+    fn test_override_large_bonus_to_testing_makes_it_win_for_ambiguous_turn() {
+        // Ambiguous turn: moderate writes + bash, no test commands.
+        // Under defaults this classifies as something other than testing.
+        let mut tool_counts = HashMap::new();
+        tool_counts.insert("Write".to_string(), 3u32);
+        tool_counts.insert("Bash".to_string(), 3u32);
+        tool_counts.insert("Read".to_string(), 4u32);
+        let stats = ToolStats {
+            total_tool_calls: 10,
+            read_count: 4,
+            write_count: 3,
+            bash_count: 3,
+            tool_counts,
+            write_ratio: 0.30,
+            read_ratio: 0.40,
+            bash_ratio: 0.30,
+            has_test_commands: false,
+            unique_file_count: 4,
+            ..base_stats()
+        };
+
+        let default_result = classify_with_config(&stats, &ClassifierConfig::default());
+        assert_ne!(
+            default_result.category, "testing",
+            "ambiguous fixture must NOT classify as testing under defaults, got: {} ({:.2})",
+            default_result.category, default_result.confidence
+        );
+
+        // Add an unconditional +0.99 rule to testing.
+        let mut config = ClassifierConfig::default();
+        let testing_rules = config.categories.get_mut("testing").unwrap();
+        testing_rules.rules.push(ScoringRule {
+            condition: Condition::Threshold {
+                field: "total_tool_calls".to_string(),
+                op: CompareOp::Gte,
+                value: 0.0, // always true
+            },
+            weight: 0.99,
+            description: "test override: unconditional testing boost".to_string(),
+        });
+
+        let result = classify_with_config(&stats, &config);
+        assert_eq!(
+            result.category, "testing",
+            "testing with +0.99 unconditional bonus must win, got: {} ({:.2})",
+            result.category, result.confidence
+        );
+    }
+
+    // ── Test 5 ────────────────────────────────────────────────────────────────
+    // Golden regression test: classify 8 representative fixtures under the
+    // default config and assert the expected category.  This catches regressions
+    // when default weights are inadvertently changed.
+    #[test]
+    fn test_golden_default_config_regression() {
+        struct Case {
+            label: &'static str,
+            stats: ToolStats,
+            expected_category: &'static str,
+        }
+
+        fn make_stats(
+            tool_counts: HashMap<String, u32>,
+            write_ratio: f32,
+            read_ratio: f32,
+            bash_ratio: f32,
+            total_lines_changed: i32,
+            unique_file_count: u32,
+            has_test_commands: bool,
+            has_errors: bool,
+            has_doc_writes: bool,
+            has_doc_reads: bool,
+            has_build_commands: bool,
+            has_test_file_refs: bool,
+            has_task_management_commands: bool,
+        ) -> ToolStats {
+            let total: u32 = tool_counts.values().sum();
+            let read_count = tool_counts.get("Read").copied().unwrap_or(0);
+            let write_count = tool_counts.get("Write").copied().unwrap_or(0)
+                + tool_counts.get("Edit").copied().unwrap_or(0);
+            let bash_count = tool_counts.get("Bash").copied().unwrap_or(0);
+            ToolStats {
+                total_tool_calls: total,
+                read_count,
+                write_count,
+                bash_count,
+                tool_counts,
+                write_ratio,
+                read_ratio,
+                bash_ratio,
+                total_lines_changed,
+                unique_file_count,
+                has_test_commands,
+                has_errors,
+                has_doc_writes,
+                has_doc_reads,
+                has_build_commands,
+                has_test_file_refs,
+                has_task_management_commands,
+                ..ToolStats::default()
+            }
+        }
+
+        let cases = vec![
+            // 1. Context loading: read-heavy, LS+Glob, doc reads
+            Case {
+                label: "context_loading: read-heavy with doc reads",
+                stats: make_stats(
+                    {let mut m = HashMap::new(); m.insert("Read".to_string(), 10u32); m.insert("Glob".to_string(), 4u32); m.insert("LS".to_string(), 3u32); m},
+                    0.0, 0.85, 0.0, 0, 8, false, false, false, true, false, false, false,
+                ),
+                expected_category: "context_loading",
+            },
+            // 2. Generation: high write ratio, many lines changed
+            Case {
+                label: "generation: write_ratio=0.80 + 150 lines",
+                stats: generation_stats(),
+                expected_category: "generation",
+            },
+            // 3. Debugging: test commands + errors + bash-heavy
+            Case {
+                label: "debugging: test commands + errors + bash-heavy",
+                stats: make_stats(
+                    {let mut m = HashMap::new(); m.insert("Bash".to_string(), 6u32); m.insert("Read".to_string(), 4u32); m},
+                    0.0, 0.4, 0.6, 0, 3, true, true, false, false, false, false, false,
+                ),
+                expected_category: "debugging",
+            },
+            // 4. Documentation: doc writes, no bash
+            Case {
+                label: "documentation: doc writes + doc reads + write_ratio=0.50",
+                stats: make_stats(
+                    {let mut m = HashMap::new(); m.insert("Write".to_string(), 5u32); m.insert("Read".to_string(), 5u32); m},
+                    0.50, 0.50, 0.0, 0, 3, false, false, true, true, false, false, false,
+                ),
+                expected_category: "documentation",
+            },
+            // 5. Exploration: bash-heavy, no test commands, no errors, no writes
+            Case {
+                label: "exploration: bash-heavy no doc reads no writes",
+                stats: make_stats(
+                    {let mut m = HashMap::new(); m.insert("Bash".to_string(), 8u32); m.insert("Grep".to_string(), 2u32); m.insert("Read".to_string(), 1u32); m},
+                    0.0, 0.09, 0.73, 0, 4, false, false, false, false, false, false, false,
+                ),
+                expected_category: "exploration",
+            },
+            // 6. Code review: many files, lots of reads, Grep, no writes
+            Case {
+                label: "code_review: Read×15 Grep×3 12 files no writes",
+                stats: make_stats(
+                    {let mut m = HashMap::new(); m.insert("Read".to_string(), 15u32); m.insert("Grep".to_string(), 3u32); m},
+                    0.0, 0.83, 0.0, 0, 12, false, false, false, false, false, false, false,
+                ),
+                expected_category: "code_review",
+            },
+            // 7. Planning: task management commands + bash-heavy
+            Case {
+                label: "planning: task management bash + bash_ratio=1.0",
+                stats: make_stats(
+                    {let mut m = HashMap::new(); m.insert("Bash".to_string(), 5u32); m},
+                    0.0, 0.0, 1.0, 0, 0, false, false, false, false, false, false, true,
+                ),
+                expected_category: "planning",
+            },
+            // 8. Discussion: zero tool calls (fast-path)
+            Case {
+                label: "discussion: zero tool calls",
+                stats: ToolStats { total_tool_calls: 0, ..ToolStats::default() },
+                expected_category: "discussion",
+            },
+        ];
+
+        let config = ClassifierConfig::default();
+        for case in &cases {
+            let result = classify_with_config(&case.stats, &config);
+            assert_eq!(
+                result.category, case.expected_category,
+                "golden[{}]: expected '{}', got '{}' (confidence {:.2})",
+                case.label, case.expected_category, result.category, result.confidence
+            );
+        }
+    }
+
+    // ── Test 6 ────────────────────────────────────────────────────────────────
+    // Override: set discussion_confidence to 0.3.
+    // Zero-tool-call turns must use the overridden confidence value.
+    #[test]
+    fn test_override_discussion_confidence_changes_zero_tool_call_confidence() {
+        let mut config = ClassifierConfig::default();
+        config.global.discussion_confidence = 0.3;
+
+        let stats = ToolStats {
+            total_tool_calls: 0,
+            ..base_stats()
+        };
+
+        let result = classify_with_config(&stats, &config);
+        assert_eq!(
+            result.category, "discussion",
+            "zero tool calls must still classify as discussion, got: {}",
+            result.category
+        );
+        assert!(
+            (result.confidence - 0.3).abs() < f32::EPSILON,
+            "discussion_confidence override to 0.3 must be reflected, got {:.4}",
+            result.confidence
+        );
+    }
+
+    // ── Test 7 ────────────────────────────────────────────────────────────────
+    // Override: replace the entire "context_loading" category with a single
+    // unconditional rule so it always scores 1.0, then verify context_loading
+    // wins for a generation-shaped turn.
+    #[test]
+    fn test_override_replace_category_rules_wins_for_any_turn() {
+        let mut config = ClassifierConfig::default();
+        config.categories.insert(
+            "context_loading".to_string(),
+            CategoryConfig {
+                rules: vec![ScoringRule {
+                    condition: Condition::Threshold {
+                        field: "total_tool_calls".to_string(),
+                        op: CompareOp::Gte,
+                        value: 0.0, // always true
+                    },
+                    weight: 1.0,
+                    description: "test override: unconditional context_loading score".to_string(),
+                }],
+            },
+        );
+
+        // Ensure generation no longer wins even for a heavy-write turn.
+        let stats = generation_stats();
+        let result = classify_with_config(&stats, &config);
+        assert_eq!(
+            result.category, "context_loading",
+            "context_loading with unconditional 1.0 score must win over generation, got: {} ({:.2})",
+            result.category, result.confidence
+        );
+    }
+}
