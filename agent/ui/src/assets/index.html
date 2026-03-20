@@ -687,6 +687,11 @@ function renderTurnDetail(app) {
         ${clsHTML}
       </div>
 
+      <div class="detail-section" id="review-section">
+        <h3>Review Notes</h3>
+        ${buildReviewSectionHTML(turn)}
+      </div>
+
       <div class="detail-section">
         <h3>Tool Stats</h3>
         <div class="tool-stats-grid">${toolStatsHTML}</div>
@@ -708,6 +713,108 @@ function renderTurnDetail(app) {
   app.querySelector('#bc-turns').addEventListener('click', () => {
     if (state.selectedSession) navigate('turns');
     else navigate('sessions');
+  });
+
+  bindReviewSectionEvents(app, turn);
+}
+
+// ── Review section (human classification + notes) ─────────────────────────────
+
+function buildReviewSectionHTML(turn) {
+  const cats = state.allCategories || [];
+  const humanCls = turn.human_classification;
+  const humanCatId = humanCls?.category_id || '';
+  const notes = humanCls?.notes || '';
+
+  const catOptions = cats.map(c => {
+    const selected = humanCatId === c.id ? ' selected' : '';
+    return `<option value="${escHtml(c.id)}"${selected}>${escHtml(c.label)}</option>`;
+  }).join('');
+
+  return `
+    <div style="display:flex;flex-direction:column;gap:10px;max-width:600px">
+      <div style="display:flex;align-items:center;gap:10px">
+        <label for="review-category" style="font-size:13px;color:#555;white-space:nowrap">Human label:</label>
+        <select
+          id="review-category"
+          class="human-label-select"
+          style="max-width:200px;font-size:13px;padding:4px 6px"
+          aria-label="Human classification label"
+        ><option value="">— unset —</option>${catOptions}</select>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px">
+        <label for="review-notes" style="font-size:13px;color:#555">Notes:</label>
+        <textarea
+          id="review-notes"
+          rows="3"
+          placeholder="Add review notes…"
+          style="width:100%;font-size:13px;font-family:inherit;padding:8px 10px;border:1px solid #d1d5db;border-radius:4px;resize:vertical;line-height:1.5;color:#1a1a1a"
+          aria-label="Review notes"
+        >${escHtml(notes)}</textarea>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <button
+          id="review-save-btn"
+          style="padding:6px 16px;background:#2563eb;color:#fff;border:none;border-radius:4px;font-size:13px;cursor:pointer"
+        >Save</button>
+        <span id="review-save-status" style="font-size:12px;color:#16a34a;opacity:0;transition:opacity 0.3s" aria-live="polite"></span>
+      </div>
+    </div>`;
+}
+
+function bindReviewSectionEvents(app, turn) {
+  const saveBtn = app.querySelector('#review-save-btn');
+  const notesArea = app.querySelector('#review-notes');
+  const catSelect = app.querySelector('#review-category');
+  const statusEl = app.querySelector('#review-save-status');
+
+  if (!saveBtn) return;
+
+  async function saveReview() {
+    const categoryId = catSelect.value || null;
+    const notes = notesArea.value.trim() || null;
+
+    // At least one of category or notes must be provided, or we allow clearing
+    const payload = {};
+    if (categoryId !== null) payload.category_id = categoryId;
+    if (notes !== null) payload.notes = notes;
+
+    try {
+      await apiPost(`/api/turns/${turn.id}/classification`, payload);
+      // Update local state
+      state.selectedTurn.human_classification = {
+        ...(state.selectedTurn.human_classification || {}),
+        ...(categoryId !== null ? { category_id: categoryId } : {}),
+        ...(notes !== null ? { notes } : {}),
+      };
+      // Also update the turn in the turns list if cached
+      if (state.turns) {
+        const cached = state.turns.find(t => t.id === turn.id);
+        if (cached) {
+          cached.human_classification = state.selectedTurn.human_classification;
+        }
+      }
+      // Show confirmation
+      statusEl.textContent = 'Saved';
+      statusEl.style.opacity = '1';
+      setTimeout(() => { statusEl.style.opacity = '0'; }, 2000);
+      // Flash the save button
+      saveBtn.style.background = '#16a34a';
+      setTimeout(() => { saveBtn.style.background = '#2563eb'; }, 1200);
+    } catch (err) {
+      statusEl.textContent = `Error: ${err.message}`;
+      statusEl.style.color = '#b91c1c';
+      statusEl.style.opacity = '1';
+      setTimeout(() => { statusEl.style.opacity = '0'; statusEl.style.color = '#16a34a'; }, 3000);
+    }
+  }
+
+  saveBtn.addEventListener('click', saveReview);
+
+  // Auto-expand textarea as content grows
+  notesArea.addEventListener('input', () => {
+    notesArea.style.height = 'auto';
+    notesArea.style.height = notesArea.scrollHeight + 'px';
   });
 }
 
