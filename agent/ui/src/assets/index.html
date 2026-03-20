@@ -233,6 +233,103 @@
   .pagination button:hover:not(:disabled) { background: #f9fafb; }
   .pagination button:disabled { opacity: 0.4; cursor: default; }
   .pagination .page-info { color: #555; }
+
+  /* Filter toolbar */
+  .filter-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+    margin-bottom: 14px;
+    padding: 10px 14px;
+    background: #f9fafb;
+    border: 1px solid #e5e7eb;
+    border-radius: 6px;
+    font-size: 13px;
+  }
+
+  .filter-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .filter-group label {
+    color: #555;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+
+  .filter-btn-group {
+    display: flex;
+    gap: 2px;
+  }
+
+  .filter-btn {
+    padding: 3px 10px;
+    border: 1px solid #d1d5db;
+    border-radius: 4px;
+    background: #fff;
+    color: #374151;
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.1s, border-color 0.1s;
+  }
+
+  .filter-btn:hover { background: #f3f4f6; }
+
+  .filter-btn.active {
+    background: #2563eb;
+    border-color: #2563eb;
+    color: #fff;
+  }
+
+  /* Review progress bar */
+  .review-progress {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: #555;
+    margin-left: auto;
+  }
+
+  .review-progress-track {
+    width: 100px;
+    height: 8px;
+    background: #e5e7eb;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+
+  .review-progress-fill {
+    height: 100%;
+    background: #16a34a;
+    border-radius: 4px;
+    transition: width 0.3s;
+  }
+
+  /* Sortable table header */
+  th.sortable {
+    cursor: pointer;
+    user-select: none;
+  }
+
+  th.sortable:hover { color: #1a1a1a; }
+  th.sort-active { color: #2563eb; }
+
+  /* Session review badge */
+  .needs-review {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    background: #f59e0b;
+    border-radius: 50%;
+    margin-left: 4px;
+    vertical-align: middle;
+    title: "needs review";
+  }
 </style>
 </head>
 <body>
@@ -265,6 +362,10 @@ const state = {
   stats: null,              // overview stats
   categories: null,         // category stats (for summary view)
   allCategories: null,      // all categories from /api/categories (for human classification)
+  // Turn filter state (persists during session)
+  turnConfidenceFilter: 'all',   // 'all' | 'low' | 'medium' | 'high'
+  turnReviewFilter: 'all',       // 'all' | 'unreviewed' | 'reviewed' | 'disagreements'
+  turnSortBy: 'time',            // 'time' | 'confidence'
 };
 
 // ── Navigation ─────────────────────────────────────────────────────────────────
@@ -441,6 +542,110 @@ async function loadSessionAndNavigate(id) {
 
 // ── Turn timeline view ────────────────────────────────────────────────────────
 
+// Returns the subset of turns matching current filter state
+function applyTurnFilters(turns) {
+  let result = turns;
+
+  // Confidence filter
+  if (state.turnConfidenceFilter === 'low') {
+    result = result.filter(t => (t.classification?.confidence ?? 0) < 0.6);
+  } else if (state.turnConfidenceFilter === 'medium') {
+    result = result.filter(t => {
+      const c = t.classification?.confidence ?? 0;
+      return c >= 0.6 && c <= 0.8;
+    });
+  } else if (state.turnConfidenceFilter === 'high') {
+    result = result.filter(t => (t.classification?.confidence ?? 0) > 0.8);
+  }
+
+  // Review status filter
+  if (state.turnReviewFilter === 'unreviewed') {
+    result = result.filter(t => !t.human_classification?.category_id);
+  } else if (state.turnReviewFilter === 'reviewed') {
+    result = result.filter(t => !!t.human_classification?.category_id);
+  } else if (state.turnReviewFilter === 'disagreements') {
+    result = result.filter(t => {
+      const h = t.human_classification?.category_id;
+      const a = t.classification?.category_id;
+      return h && a && h !== a;
+    });
+  }
+
+  // Sort
+  if (state.turnSortBy === 'confidence') {
+    result = result.slice().sort((a, b) => {
+      const ca = a.classification?.confidence ?? 0;
+      const cb = b.classification?.confidence ?? 0;
+      return ca - cb; // ascending: lowest confidence first
+    });
+  }
+  // 'time' sort preserves original ordinal order (already sorted by API)
+
+  return result;
+}
+
+function reviewProgressCounts(turns) {
+  const total = turns.length;
+  const reviewed = turns.filter(t => !!t.human_classification?.category_id).length;
+  return { total, reviewed };
+}
+
+function buildFilterToolbarHTML(turns) {
+  const { total, reviewed } = reviewProgressCounts(turns);
+  const pct = total > 0 ? Math.round((reviewed / total) * 100) : 0;
+
+  function btn(group, value, label) {
+    const active = state[group] === value ? ' active' : '';
+    return `<button class="filter-btn${active}" data-filter-group="${escHtml(group)}" data-filter-value="${escHtml(value)}">${escHtml(label)}</button>`;
+  }
+
+  return `<div class="filter-toolbar" role="toolbar" aria-label="Turn filters">
+    <div class="filter-group">
+      <label>Confidence:</label>
+      <div class="filter-btn-group" role="group" aria-label="Confidence filter">
+        ${btn('turnConfidenceFilter', 'all', 'All')}
+        ${btn('turnConfidenceFilter', 'low', 'Low (<0.6)')}
+        ${btn('turnConfidenceFilter', 'medium', 'Medium (0.6–0.8)')}
+        ${btn('turnConfidenceFilter', 'high', 'High (>0.8)')}
+      </div>
+    </div>
+    <div class="filter-group">
+      <label>Review:</label>
+      <div class="filter-btn-group" role="group" aria-label="Review status filter">
+        ${btn('turnReviewFilter', 'all', 'All')}
+        ${btn('turnReviewFilter', 'unreviewed', 'Unreviewed')}
+        ${btn('turnReviewFilter', 'reviewed', 'Reviewed')}
+        ${btn('turnReviewFilter', 'disagreements', 'Disagreements')}
+      </div>
+    </div>
+    <div class="filter-group">
+      <label>Sort:</label>
+      <div class="filter-btn-group" role="group" aria-label="Sort order">
+        ${btn('turnSortBy', 'time', 'Time')}
+        ${btn('turnSortBy', 'confidence', 'Confidence ↑')}
+      </div>
+    </div>
+    <div class="review-progress" aria-label="Review progress">
+      <span id="review-progress-text">${reviewed} of ${total} reviewed (${pct}%)</span>
+      <div class="review-progress-track" role="progressbar" aria-valuenow="${reviewed}" aria-valuemin="0" aria-valuemax="${total}" aria-label="Review progress">
+        <div class="review-progress-fill" id="review-progress-fill" style="width:${pct}%"></div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function updateReviewProgress() {
+  const turns = state.turns || [];
+  const { total, reviewed } = reviewProgressCounts(turns);
+  const pct = total > 0 ? Math.round((reviewed / total) * 100) : 0;
+  const textEl = document.getElementById('review-progress-text');
+  const fillEl = document.getElementById('review-progress-fill');
+  const trackEl = fillEl?.closest('[role="progressbar"]');
+  if (textEl) textEl.textContent = `${reviewed} of ${total} reviewed (${pct}%)`;
+  if (fillEl) fillEl.style.width = `${pct}%`;
+  if (trackEl) trackEl.setAttribute('aria-valuenow', String(reviewed));
+}
+
 function buildHumanLabelSelect(turnId, humanCatId) {
   const cats = state.allCategories || [];
   const options = cats.map(c => {
@@ -457,7 +662,8 @@ function buildHumanLabelSelect(turnId, humanCatId) {
 
 function renderTurns(app) {
   const session = state.selectedSession;
-  const turns = state.turns || [];
+  const allTurns = state.turns || [];
+  const turns = applyTurnFilters(allTurns);
 
   const rows = turns.map(t => {
     const cls = t.classification;
@@ -491,6 +697,7 @@ function renderTurns(app) {
   }).join('');
 
   const colSpan = 8;
+  const filterToolbar = buildFilterToolbarHTML(allTurns);
 
   app.innerHTML = `
     <div class="breadcrumb">
@@ -505,16 +712,27 @@ function renderTurns(app) {
       </div>
     </div>
     <div class="card">
-      <h2>Turns (${turns.length})</h2>
+      <h2>Turns (${turns.length}${turns.length !== allTurns.length ? ' of ' + allTurns.length : ''})</h2>
+      ${filterToolbar}
       <table>
         <thead><tr>
           <th>#</th><th>Classification</th><th>Confidence</th><th>Human Label</th><th>Tools</th><th>Files</th><th>Duration</th><th>Status</th>
         </tr></thead>
-        <tbody>${rows || `<tr><td colspan="${colSpan}" style="text-align:center;color:#888;padding:24px">No turns</td></tr>`}</tbody>
+        <tbody>${rows || `<tr><td colspan="${colSpan}" style="text-align:center;color:#888;padding:24px">No turns match filters</td></tr>`}</tbody>
       </table>
     </div>`;
 
   app.querySelector('#bc-sessions').addEventListener('click', () => navigate('sessions'));
+
+  // Filter toolbar buttons
+  app.querySelectorAll('.filter-btn[data-filter-group]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const group = btn.dataset.filterGroup;
+      const value = btn.dataset.filterValue;
+      state[group] = value;
+      renderTurns(app);
+    });
+  });
 
   // Row click — but not when clicking the select itself
   app.querySelectorAll('tr[data-turn-id]').forEach(row => {
@@ -560,6 +778,8 @@ function renderTurns(app) {
             }
           }
         }
+        // Update review progress bar
+        updateReviewProgress();
         // Flash green feedback
         sel.classList.add('saved-flash');
         setTimeout(() => sel.classList.remove('saved-flash'), 1200);
