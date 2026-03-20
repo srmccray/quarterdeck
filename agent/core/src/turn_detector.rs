@@ -931,8 +931,9 @@ pub fn is_build_command(cmd: &str) -> bool {
 ///    `jira create epic`, `tk close --bug`, etc.
 ///
 /// 2. **Known CLI prefix** (pragmatic): well-known task management CLIs (`tk `, `gh issue`,
-///    `gh pr `, `jira `) where the CLI name itself is the signal. This handles `tk create`
-///    invocations where the task noun isn't present in the command string.
+///    `gh pr `, `jira `) where the CLI name itself is the signal. This handles both mutating
+///    commands (`tk create`, `tk close`) and passive read commands (`tk list`, `tk epic`,
+///    `gh issue list`) that indicate the engineer is engaged with task management work.
 pub fn is_task_management_command(command: &str) -> bool {
     let lower = command.to_lowercase();
 
@@ -957,16 +958,23 @@ pub fn is_task_management_command(command: &str) -> bool {
 
     // Strategy 2: known task management CLI prefixes.
     // `tk ` is the Tacks CLI; `gh issue` and `gh pr ` are GitHub CLI issue/PR subcommands.
+    // Both mutating subcommands (create, close, update) and passive read subcommands (list,
+    // show, epic, ready) count — an engineer running `tk list` or `gh issue list` is engaged
+    // in task management work just as much as one running `tk create`.
     let known_cli_prefixes = ["tk ", "gh issue", "gh pr ", "jira "];
     if known_cli_prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
-        // Require at least one action verb to avoid matching passive reads like `tk list`.
-        // But management subcommands (create, close, update, comment) are considered writes;
-        // list/show/inspect are passive and excluded.
-        let management_subcommands = [
+        let task_subcommands = [
+            // Mutating subcommands
             "create", "close", "update", "assign", "comment", "label", "move", "link",
             "dep ", "reopen", "prioritize",
+            // Passive read subcommands (tk)
+            "list", "show", "ready", "blocked", "stats", "epic", "children", "prime",
+            // Passive read subcommands (gh)
+            "view", "status",
+            // jira read
+            "search", "board",
         ];
-        return management_subcommands.iter().any(|sub| lower.contains(sub));
+        return task_subcommands.iter().any(|sub| lower.contains(sub));
     }
 
     false
@@ -3353,10 +3361,58 @@ mod tests {
     }
 
     #[test]
-    fn test_is_task_management_command_tk_list_returns_false() {
+    fn test_is_task_management_command_tk_list_returns_true() {
         assert!(
-            !is_task_management_command("tk list"),
-            "tk list is a passive read, not a management action — should return false"
+            is_task_management_command("tk list"),
+            "tk list is a passive task management read — should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_tk_epic_returns_true() {
+        assert!(
+            is_task_management_command("tk epic"),
+            "tk epic is a passive task management read — should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_tk_ready_returns_true() {
+        assert!(
+            is_task_management_command("tk ready"),
+            "tk ready is a passive task management read — should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_tk_show_returns_true() {
+        assert!(
+            is_task_management_command("tk show tk-123"),
+            "tk show is a passive task management read — should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_gh_issue_list_returns_true() {
+        assert!(
+            is_task_management_command("gh issue list --label bug"),
+            "gh issue list is a passive task management read — should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_gh_pr_list_returns_true() {
+        assert!(
+            is_task_management_command("gh pr list --state open"),
+            "gh pr list is a passive task management read — should return true"
+        );
+    }
+
+    #[test]
+    fn test_is_task_management_command_gh_pr_status_returns_true() {
+        assert!(
+            is_task_management_command("gh pr status"),
+            "gh pr status is a passive task management read — should return true"
         );
     }
 

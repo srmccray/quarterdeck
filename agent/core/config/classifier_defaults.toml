@@ -293,6 +293,11 @@ value = 0.1
 # backlog via CLI tools (tk, gh issue, etc.).  The has_task_management_commands
 # signal is weighted very high (0.70) to beat exploration's bash bonuses.
 # Build/test commands and errors strongly disqualify this category.
+#
+# has_task_management_commands covers BOTH mutating commands (tk create, tk close,
+# gh issue comment) AND passive read commands (tk list, tk epic, tk ready, tk show,
+# gh issue list, gh pr list, gh pr status).  Reading the task board is task
+# management work, not exploration.
 
 [[categories.planning.rules]]
 weight = 0.7
