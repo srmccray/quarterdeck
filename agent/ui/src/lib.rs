@@ -199,6 +199,7 @@ pub struct TurnResponse {
     pub status: String,
     pub classification: Option<ClassificationResponse>,
     pub human_classification: Option<ClassificationResponse>,
+    pub ai_classification: Option<ClassificationResponse>,
     pub prompt_text: Option<String>,
     pub bash_commands: Vec<BashCommandResponse>,
 }
@@ -224,12 +225,15 @@ pub struct ClassificationResponse {
 pub struct HumanClassificationRequest {
     pub category_id: String,
     pub notes: Option<String>,
+    /// Classification method. Must be `"human"` or `"ai"`. Defaults to `"human"` if omitted.
+    pub method: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ClassificationPairResponse {
     pub heuristic: Option<ClassificationResponse>,
     pub human: Option<ClassificationResponse>,
+    pub ai: Option<ClassificationResponse>,
 }
 
 #[derive(Debug, Serialize)]
@@ -397,6 +401,7 @@ pub(crate) mod handlers {
                 status: turn.status,
                 classification,
                 human_classification: None,
+                ai_classification: None,
                 prompt_text: None,
                 bash_commands: Vec::new(),
             });
@@ -429,6 +434,12 @@ pub(crate) mod handlers {
             .await?
             .map(classification_to_response);
 
+        let ai_classification = state
+            .store
+            .get_classification_by_method_for_turn(&turn.id, "ai")
+            .await?
+            .map(classification_to_response);
+
         let prompt_text = state
             .store
             .get_raw_prompt_for_turn(&turn.id)
@@ -456,6 +467,7 @@ pub(crate) mod handlers {
             status: turn.status,
             classification,
             human_classification,
+            ai_classification,
             prompt_text,
             bash_commands,
         };
@@ -588,6 +600,18 @@ pub(crate) mod handlers {
             return Ok((StatusCode::NOT_FOUND, axum::Json(body)).into_response());
         }
 
+        // Validate and resolve method — defaults to "human" when omitted.
+        let method = match req.method.as_deref().unwrap_or("human") {
+            "human" => "human",
+            "ai" => "ai",
+            other => {
+                let body = serde_json::json!({
+                    "error": format!("invalid method {:?} — expected 'human' or 'ai'", other)
+                });
+                return Ok((StatusCode::BAD_REQUEST, axum::Json(body)).into_response());
+            }
+        };
+
         // Verify category_id is valid.
         let valid = state.store.is_valid_category(&req.category_id).await?;
         if !valid {
@@ -595,14 +619,14 @@ pub(crate) mod handlers {
             return Ok((StatusCode::BAD_REQUEST, axum::Json(body)).into_response());
         }
 
-        // Store human classification with confidence 1.0 (reviewer is certain).
+        // Store classification with confidence 1.0 (reviewer is certain).
         state
             .store
             .upsert_classification(
                 &turn_id,
                 &req.category_id,
                 1.0,
-                "human",
+                method,
                 None,
                 None,
                 &[],
@@ -610,7 +634,7 @@ pub(crate) mod handlers {
             )
             .await?;
 
-        // Return both heuristic and human classifications.
+        // Return heuristic, human, and ai classifications.
         let heuristic = state
             .store
             .get_classification_by_method_for_turn(&turn_id, "heuristic")
@@ -623,7 +647,13 @@ pub(crate) mod handlers {
             .await?
             .map(classification_to_response);
 
-        let pair = ClassificationPairResponse { heuristic, human };
+        let ai = state
+            .store
+            .get_classification_by_method_for_turn(&turn_id, "ai")
+            .await?
+            .map(classification_to_response);
+
+        let pair = ClassificationPairResponse { heuristic, human, ai };
         Ok(axum::Json(serde_json::json!({ "classification": pair })).into_response())
     }
 }
@@ -1294,6 +1324,158 @@ mod tests {
         assert!(
             json["turn"]["human_classification"].is_null(),
             "human_classification should be null when not reviewed"
+        );
+    }
+
+    // ── method='ai' on POST /api/turns/:id/classification ─────────────────
+
+    #[tokio::test]
+    async fn test_post_classification_with_method_ai_stores_ai_method_row() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server
+            .post(&format!("/api/turns/{turn_id}/classification"))
+            .json(&serde_json::json!({ "category_id": "debugging", "method": "ai" }))
+            .await;
+
+        response.assert_status_ok();
+        let json = response.json::<serde_json::Value>();
+        let ai = &json["classification"]["ai"];
+        assert_eq!(ai["method"].as_str().unwrap(), "ai");
+        assert_eq!(ai["category_id"].as_str().unwrap(), "debugging");
+        assert!((ai["confidence"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        // human should remain null
+        assert!(json["classification"]["human"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_post_classification_with_explicit_method_human_stores_human_row() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server
+            .post(&format!("/api/turns/{turn_id}/classification"))
+            .json(&serde_json::json!({ "category_id": "iteration", "method": "human" }))
+            .await;
+
+        response.assert_status_ok();
+        let json = response.json::<serde_json::Value>();
+        let human = &json["classification"]["human"];
+        assert_eq!(human["method"].as_str().unwrap(), "human");
+        assert_eq!(human["category_id"].as_str().unwrap(), "iteration");
+        // ai should remain null
+        assert!(json["classification"]["ai"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_post_classification_with_no_method_defaults_to_human() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server
+            .post(&format!("/api/turns/{turn_id}/classification"))
+            .json(&serde_json::json!({ "category_id": "exploration" }))
+            .await;
+
+        response.assert_status_ok();
+        let json = response.json::<serde_json::Value>();
+        let human = &json["classification"]["human"];
+        assert_eq!(
+            human["method"].as_str().unwrap(),
+            "human",
+            "omitting method should default to 'human'"
+        );
+        assert_eq!(human["category_id"].as_str().unwrap(), "exploration");
+    }
+
+    #[tokio::test]
+    async fn test_post_classification_with_invalid_method_returns_400() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server
+            .post(&format!("/api/turns/{turn_id}/classification"))
+            .json(&serde_json::json!({ "category_id": "generation", "method": "robot" }))
+            .await;
+
+        response.assert_status(StatusCode::BAD_REQUEST);
+        let json = response.json::<serde_json::Value>();
+        assert!(
+            json["error"].as_str().unwrap().contains("invalid method"),
+            "error message should mention 'invalid method'"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_turn_detail_includes_ai_classification_when_present() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        // Add an ai classification directly.
+        store
+            .upsert_classification(
+                &turn_id,
+                "planning",
+                1.0,
+                "ai",
+                None,
+                None,
+                &[],
+                Some("AI labelled this as planning"),
+            )
+            .await
+            .expect("ai classification");
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server.get(&format!("/api/turns/{turn_id}")).await;
+        response.assert_status_ok();
+
+        let json = response.json::<serde_json::Value>();
+        let turn = &json["turn"];
+
+        // Heuristic still intact.
+        assert_eq!(turn["classification"]["category_id"].as_str().unwrap(), "generation");
+
+        // AI classification should be present.
+        let ai = &turn["ai_classification"];
+        assert_eq!(ai["category_id"].as_str().unwrap(), "planning");
+        assert_eq!(ai["method"].as_str().unwrap(), "ai");
+        assert_eq!(ai["notes"].as_str().unwrap(), "AI labelled this as planning");
+
+        // Human classification should be absent.
+        assert!(turn["human_classification"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_get_turn_detail_ai_classification_is_null_when_not_present() {
+        let store = make_store().await;
+        let (_session_id, turn_id) = make_session_with_turn(&store).await;
+
+        let state = Arc::new(AppState { store });
+        let server = TestServer::new(router(state));
+
+        let response = server.get(&format!("/api/turns/{turn_id}")).await;
+        response.assert_status_ok();
+
+        let json = response.json::<serde_json::Value>();
+        assert!(
+            json["turn"]["ai_classification"].is_null(),
+            "ai_classification should be null when not set"
         );
     }
 }

@@ -741,10 +741,20 @@ function renderTurns(app) {
 
     const humanCatId = t.human_classification?.category_id || '';
     const heuristicCatId = cls?.category_id || '';
+    const aiCatId = t.ai_classification?.category_id || '';
     const hasDisagreement = humanCatId && heuristicCatId && humanCatId !== heuristicCatId;
     const disagreementIcon = hasDisagreement
       ? `<span class="disagreement-icon" title="Human label differs from heuristic" aria-label="Disagreement with heuristic classification">!</span>`
       : '';
+
+    // AI label cell — read-only badge (AI labels are set via CLI/API, not UI)
+    const aiDisagreement = aiCatId && heuristicCatId && aiCatId !== heuristicCatId;
+    const aiDisagreementIcon = aiDisagreement
+      ? `<span class="disagreement-icon" title="AI label differs from heuristic" aria-label="AI disagrees with heuristic">!</span>`
+      : '';
+    const aiLabelCell = aiCatId
+      ? `${categoryBadge(aiCatId)}${aiDisagreementIcon}`
+      : `<span style="color:#bbb">—</span>`;
 
     const rowClass = hasDisagreement ? 'clickable disagreement' : 'clickable';
 
@@ -753,6 +763,7 @@ function renderTurns(app) {
       <td>${badge}</td>
       <td>${confidence}</td>
       <td>${buildHumanLabelSelect(t.id, humanCatId)}${disagreementIcon}</td>
+      <td>${aiLabelCell}</td>
       <td>${tools} calls${writes ? ' · ' + escHtml(writes) : ''}</td>
       <td>${files} files</td>
       <td>${escHtml(dur)}</td>
@@ -760,7 +771,7 @@ function renderTurns(app) {
     </tr>`;
   }).join('');
 
-  const colSpan = 8;
+  const colSpan = 9;
   const filterToolbar = buildFilterToolbarHTML(allTurns);
 
   app.innerHTML = `
@@ -780,7 +791,7 @@ function renderTurns(app) {
       ${filterToolbar}
       <table>
         <thead><tr>
-          <th>#</th><th>Classification</th><th>Confidence</th><th>Human Label</th><th>Tools</th><th>Files</th><th>Duration</th><th>Status</th>
+          <th>#</th><th>Classification</th><th>Confidence</th><th>Human Label</th><th>AI Label</th><th>Tools</th><th>Files</th><th>Duration</th><th>Status</th>
         </tr></thead>
         <tbody>${rows || `<tr><td colspan="${colSpan}" style="text-align:center;color:#888;padding:24px">No turns match filters</td></tr>`}</tbody>
       </table>
@@ -883,6 +894,8 @@ function renderTurnDetail(app) {
   const cmds = state.bashCommands || [];
   const ts = turn.tool_stats || {};
   const cls = turn.classification;
+  const humanCls = turn.human_classification;
+  const aiCls = turn.ai_classification;
 
   // Tool stats pairs
   const toolStatRows = [
@@ -906,14 +919,35 @@ function renderTurnDetail(app) {
     `<div class="tool-stat-item"><span class="tool-stat-key">${escHtml(k)}</span><span class="tool-stat-val">${escHtml(String(v))}</span></div>`
   ).join('');
 
-  // Classification block
+  // Classification block — three-way: heuristic | AI | human
+  function classificationCard(label, c, extraNote) {
+    if (!c) return `<div style="flex:1;min-width:160px;padding:10px 14px;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;opacity:0.55">
+      <div style="font-size:11px;color:#888;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:8px">${escHtml(label)}</div>
+      <span style="font-size:13px;color:#aaa">—</span>
+    </div>`;
+    const agreesWithHeuristic = cls && c !== cls && c.category_id !== cls.category_id;
+    const borderColor = agreesWithHeuristic ? '#f59e0b' : '#e5e7eb';
+    return `<div style="flex:1;min-width:160px;padding:10px 14px;background:#f9fafb;border:1px solid ${borderColor};border-radius:6px">
+      <div style="font-size:11px;color:#888;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:8px">${escHtml(label)}</div>
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+        ${categoryBadge(c.category_id)}
+        ${agreesWithHeuristic ? `<span style="font-size:11px;color:#92400e;font-weight:600" title="Disagrees with heuristic">!</span>` : ''}
+      </div>
+      <div style="font-size:12px;color:#666">${(c.confidence * 100).toFixed(1)}% confidence</div>
+      ${c.notes ? `<div style="font-size:12px;color:#555;margin-top:4px;font-style:italic">${escHtml(c.notes)}</div>` : ''}
+      ${extraNote || ''}
+    </div>`;
+  }
+
   const clsHTML = cls ? `
-    <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
-      ${categoryBadge(cls.category_id)}
-      <span style="font-size:13px;color:#555">${(cls.confidence * 100).toFixed(1)}% confidence · ${escHtml(cls.method)}</span>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px">
+      ${classificationCard('Heuristic', cls, '')}
+      ${classificationCard('AI', aiCls, '')}
+      ${classificationCard('Human', humanCls, '')}
     </div>
     ${cls.runner_up_category_id ? `<div style="font-size:12px;color:#888;margin-bottom:8px">Runner-up: ${categoryBadge(cls.runner_up_category_id)} ${(cls.runner_up_confidence * 100).toFixed(1)}%</div>` : ''}
     ${cls.evidence && cls.evidence.length ? `
+      <div style="font-size:12px;color:#888;margin-bottom:4px">Heuristic evidence:</div>
       <ul class="evidence-list">
         ${cls.evidence.map(e => `<li>${escHtml(e)}</li>`).join('')}
       </ul>` : '<p style="font-size:13px;color:#888">No evidence recorded.</p>'}

@@ -50,6 +50,50 @@ pub struct CategoryRow {
     pub description: String,
 }
 
+/// One row in the classification comparison export.
+///
+/// Produced by [`Store::export_classification_comparison`]. Carries both the
+/// heuristic classification and the human correction (if any) side-by-side so
+/// that callers can analyse agreement rates and flag rules that are producing
+/// systematic mis-classifications.
+pub struct ClassificationExportRow {
+    pub turn_id: String,
+    pub session_id: String,
+    pub turn_ordinal: i64,
+
+    /// Heuristic category slug (always present — every completed turn is classified).
+    pub heuristic_category: String,
+    pub heuristic_confidence: f64,
+
+    /// Human-supplied category, if the turn has been reviewed.
+    pub human_category: Option<String>,
+    /// Reviewer notes attached to the human classification.
+    pub human_notes: Option<String>,
+
+    /// `Some(true)` if the human and heuristic categories agree,
+    /// `Some(false)` if they disagree, `None` if not reviewed.
+    pub agreement: Option<bool>,
+
+    /// AI-generated category, if one exists (method='ai').
+    pub ai_category: Option<String>,
+    /// Notes attached to the AI classification.
+    pub ai_notes: Option<String>,
+
+    /// `Some(true)` if the AI and heuristic categories agree,
+    /// `Some(false)` if they disagree, `None` if no AI classification.
+    pub ai_agreement: Option<bool>,
+
+    // Key tool-stat signals used by the heuristic classifier.
+    pub write_ratio: f32,
+    pub read_ratio: f32,
+    pub bash_ratio: f32,
+    pub total_tool_calls: u32,
+
+    /// Evidence strings from the heuristic classification, serialised as a
+    /// JSON array.  Consumers may parse or treat as an opaque string.
+    pub evidence: String,
+}
+
 impl Store {
     /// Open (or create) a file-backed SQLite database and run all embedded
     /// migrations.
@@ -1087,6 +1131,121 @@ impl Store {
         .context("fetching active categories")?;
 
         Ok(rows)
+    }
+
+    // ── Classification comparison export ─────────────────────────────────────
+
+    /// Export classification comparison data for analysis.
+    ///
+    /// Returns one [`ClassificationExportRow`] per turn, joining the heuristic
+    /// classification and the human correction (if any).  Only turns that have
+    /// at least a heuristic classification are returned.
+    ///
+    /// - `session_id`: when `Some`, only turns belonging to that session are
+    ///   returned.
+    /// - `reviewed_only`: when `true`, only turns that have a human
+    ///   classification are included.
+    pub async fn export_classification_comparison(
+        &self,
+        session_id: Option<&str>,
+        reviewed_only: bool,
+    ) -> Result<Vec<ClassificationExportRow>> {
+        // Build query dynamically — optional filters prevent compile-time macro use.
+        let mut q = String::from(
+            r#"
+            SELECT
+                t.id              AS turn_id,
+                t.session_id      AS session_id,
+                t.ordinal         AS turn_ordinal,
+                t.tool_stats      AS tool_stats_json,
+                heur.category_id  AS heuristic_category,
+                heur.confidence   AS heuristic_confidence,
+                heur.evidence     AS heuristic_evidence,
+                human.category_id AS human_category,
+                human.notes       AS human_notes,
+                ai.category_id    AS ai_category,
+                ai.notes          AS ai_notes
+            FROM turns t
+            JOIN classifications heur
+              ON heur.turn_id = t.id AND heur.method = 'heuristic'
+            LEFT JOIN classifications human
+              ON human.turn_id = t.id AND human.method = 'human'
+            LEFT JOIN classifications ai
+              ON ai.turn_id = t.id AND ai.method = 'ai'
+            "#,
+        );
+
+        let mut conditions: Vec<&str> = Vec::new();
+        if session_id.is_some() {
+            conditions.push("t.session_id = ?");
+        }
+        if reviewed_only {
+            conditions.push("human.id IS NOT NULL");
+        }
+
+        if !conditions.is_empty() {
+            q.push_str("WHERE ");
+            q.push_str(&conditions.join(" AND "));
+        }
+
+        q.push_str(" ORDER BY t.session_id ASC, t.ordinal ASC");
+
+        let mut qb = sqlx::query(&q);
+        if let Some(sid) = session_id {
+            qb = qb.bind(sid);
+        }
+
+        let rows = qb
+            .fetch_all(&self.pool)
+            .await
+            .context("exporting classification comparison")?;
+
+        rows.into_iter()
+            .map(|r: sqlx::sqlite::SqliteRow| {
+                use sqlx::Row;
+
+                let tool_stats_json: String = r.try_get("tool_stats_json")?;
+                let ts: ToolStats = parse_tool_stats(&tool_stats_json)?;
+
+                let heuristic_category: String = r.try_get("heuristic_category")?;
+                let heuristic_confidence: f64 = r.try_get("heuristic_confidence")?;
+                let evidence_raw: Option<String> = r.try_get("heuristic_evidence")?;
+                let evidence = evidence_raw.unwrap_or_else(|| "[]".to_string());
+
+                let human_category: Option<String> = r.try_get("human_category")?;
+                let human_notes: Option<String> = r.try_get("human_notes")?;
+
+                let agreement = human_category
+                    .as_deref()
+                    .map(|hc| hc == heuristic_category.as_str());
+
+                let ai_category: Option<String> = r.try_get("ai_category")?;
+                let ai_notes: Option<String> = r.try_get("ai_notes")?;
+
+                let ai_agreement = ai_category
+                    .as_deref()
+                    .map(|ac| ac == heuristic_category.as_str());
+
+                Ok(ClassificationExportRow {
+                    turn_id: r.try_get("turn_id")?,
+                    session_id: r.try_get("session_id")?,
+                    turn_ordinal: r.try_get("turn_ordinal")?,
+                    heuristic_category,
+                    heuristic_confidence,
+                    human_category,
+                    human_notes,
+                    agreement,
+                    ai_category,
+                    ai_notes,
+                    ai_agreement,
+                    write_ratio: ts.write_ratio,
+                    read_ratio: ts.read_ratio,
+                    bash_ratio: ts.bash_ratio,
+                    total_tool_calls: ts.total_tool_calls,
+                    evidence,
+                })
+            })
+            .collect()
     }
 
     // ── Stats overview ────────────────────────────────────────────────────────
