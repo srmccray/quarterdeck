@@ -80,6 +80,20 @@ enum Commands {
         /// Print output as JSON
         #[arg(long)]
         json: bool,
+        /// Path to a TOML classifier config file (overrides built-in defaults).
+        /// Also read from the QUARTERDECK_CLASSIFIER_CONFIG environment variable.
+        #[arg(long, env = "QUARTERDECK_CLASSIFIER_CONFIG")]
+        classifier_config: Option<PathBuf>,
+    },
+
+    /// Show classifier accuracy by version (compared to human/AI ground truth)
+    Accuracy {
+        /// Print output as JSON
+        #[arg(long)]
+        json: bool,
+        /// Show confusion matrix for a specific version (short hash or full hash)
+        #[arg(long)]
+        version: Option<String>,
     },
 
     /// Pause capture (events are silently dropped while paused)
@@ -104,6 +118,21 @@ enum Commands {
         /// Hook type: session-start, session-end, post-tool-use, user-prompt-submit, pre-compact
         hook_type: String,
     },
+
+    /// Export classification comparison data for analysis
+    ExportLabels {
+        /// Output format: json (default) or csv
+        #[arg(long, default_value = "json")]
+        format: String,
+
+        /// Filter to a specific session UUID
+        #[arg(long)]
+        session: Option<String>,
+
+        /// Only include turns that have a human classification
+        #[arg(long)]
+        reviewed_only: bool,
+    },
 }
 
 #[tokio::main]
@@ -125,9 +154,20 @@ async fn main() -> Result<()> {
             commands::inspect::run(&data_dir, limit, session, category, full, json || cli.json)
                 .await
         }
-        Commands::Classify { reclassify, dry_run, json } => {
+        Commands::Classify { reclassify, dry_run, json, classifier_config } => {
             let data_dir = resolve_data_dir(cli.data_dir)?;
-            commands::classify::run(&data_dir, reclassify, dry_run, json || cli.json).await
+            commands::classify::run(
+                &data_dir,
+                reclassify,
+                dry_run,
+                json || cli.json,
+                classifier_config.as_deref(),
+            )
+            .await
+        }
+        Commands::Accuracy { json, version } => {
+            let data_dir = resolve_data_dir(cli.data_dir)?;
+            commands::accuracy::run(&data_dir, json || cli.json, version.as_deref()).await
         }
         Commands::Pause => {
             let data_dir = resolve_data_dir(cli.data_dir)?;
@@ -140,6 +180,13 @@ async fn main() -> Result<()> {
         Commands::Ui { port, open } => {
             let data_dir = resolve_data_dir(cli.data_dir)?;
             commands::ui::run(&data_dir, port, open).await
+        }
+        Commands::ExportLabels { format, session, reviewed_only } => {
+            let data_dir = resolve_data_dir(cli.data_dir)?;
+            let fmt = format
+                .parse::<commands::export_labels::ExportFormat>()
+                .map_err(|e| anyhow::anyhow!("--format: {e}"))?;
+            commands::export_labels::run(&data_dir, fmt, session, reviewed_only).await
         }
     }
 }
