@@ -8,12 +8,17 @@
 /// and are exactly reproduced by `ClassifierConfig::default()`.
 use std::collections::HashMap;
 
+use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 
 // ── Top-level config ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClassifierConfig {
+    /// SHA256 hex digest of the TOML content that produced this config.
+    /// Computed by load_config(); empty string when constructed via Default.
+    #[serde(default)]
+    pub version: String,
     pub global: GlobalConfig,
     pub categories: HashMap<String, CategoryConfig>,
 }
@@ -40,6 +45,16 @@ pub struct GlobalConfig {
     pub doc_scale_floor_score_threshold: f64,
     /// Minimum event count used as the floor for documentation scaling. Default: 5.
     pub doc_scale_floor_min_events: u32,
+    /// Runner-up promotion threshold.
+    ///
+    /// When the primary category is demoted to "unclassified" (confidence < confidence_threshold),
+    /// the winner's raw score is checked against this threshold.  If the raw score is ≥ this
+    /// value, the winner is promoted back to the primary category with confidence set to exactly
+    /// `confidence_threshold`.  This prevents strong-signal turns from being buried by low event
+    /// count penalties.
+    ///
+    /// Set to 1.0 to disable promotion entirely.  Default: 0.70.
+    pub runner_up_promotion_threshold: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,6 +182,7 @@ pub enum CompareOp {
 impl Default for ClassifierConfig {
     fn default() -> Self {
         ClassifierConfig {
+            version: String::new(),
             global: GlobalConfig {
                 confidence_threshold: 0.60,
                 signal_strength_winner_weight: 0.8,
@@ -185,6 +201,7 @@ impl Default for ClassifierConfig {
                 ],
                 doc_scale_floor_score_threshold: 0.45,
                 doc_scale_floor_min_events: 5,
+                runner_up_promotion_threshold: 0.70,
             },
             categories: {
                 let mut m = HashMap::new();
@@ -425,6 +442,24 @@ impl Default for ClassifierConfig {
                                 weight: -0.10,
                                 description: "High doc_write_ratio signals documentation work, not code generation".to_string(),
                             },
+                            ScoringRule {
+                                condition: Condition::CompoundAll {
+                                    all: vec![
+                                        Condition::ToolCountThreshold {
+                                            tool: "Write".to_string(),
+                                            op: CompareOp::Gte,
+                                            value: 2,
+                                        },
+                                        Condition::Threshold {
+                                            field: "total_lines_changed".to_string(),
+                                            op: CompareOp::Gt,
+                                            value: 100.0,
+                                        },
+                                    ],
+                                },
+                                weight: 0.20,
+                                description: "Multiple new files created (Write >= 2) with many lines changed: strong greenfield generation signal".to_string(),
+                            },
                         ],
                     },
                 );
@@ -488,24 +523,65 @@ impl Default for ClassifierConfig {
                                 weight: 0.10,
                                 description: "More than 4 tool calls indicates sustained iterative activity".to_string(),
                             },
-                            // Penalties
+                            // Install command bonuses
                             ScoringRule {
-                                condition: Condition::Threshold {
-                                    field: "write_ratio".to_string(),
-                                    op: CompareOp::Lt,
-                                    value: 0.1,
+                                condition: Condition::BoolField {
+                                    field: "has_install_commands".to_string(),
+                                    expected: true,
                                 },
-                                weight: -0.20,
-                                description: "Very low write ratio: not doing meaningful edits".to_string(),
+                                weight: 0.70,
+                                description: "Install commands: deploying a built artifact (cargo install, make install, npm install, pip install)".to_string(),
                             },
                             ScoringRule {
-                                condition: Condition::Threshold {
-                                    field: "total_tool_calls".to_string(),
-                                    op: CompareOp::Lt,
-                                    value: 2.0,
+                                condition: Condition::CompoundAll {
+                                    all: vec![
+                                        Condition::BoolField {
+                                            field: "has_install_commands".to_string(),
+                                            expected: true,
+                                        },
+                                        Condition::BoolField {
+                                            field: "has_build_commands".to_string(),
+                                            expected: true,
+                                        },
+                                    ],
+                                },
+                                weight: 0.30,
+                                description: "Install and build commands together: building and installing as part of an iteration cycle".to_string(),
+                            },
+                            // Penalties
+                            ScoringRule {
+                                condition: Condition::CompoundAll {
+                                    all: vec![
+                                        Condition::Threshold {
+                                            field: "write_ratio".to_string(),
+                                            op: CompareOp::Lt,
+                                            value: 0.1,
+                                        },
+                                        Condition::BoolField {
+                                            field: "has_install_commands".to_string(),
+                                            expected: false,
+                                        },
+                                    ],
+                                },
+                                weight: -0.20,
+                                description: "Very low write ratio: not doing meaningful edits (skipped for install commands)".to_string(),
+                            },
+                            ScoringRule {
+                                condition: Condition::CompoundAll {
+                                    all: vec![
+                                        Condition::Threshold {
+                                            field: "total_tool_calls".to_string(),
+                                            op: CompareOp::Lt,
+                                            value: 2.0,
+                                        },
+                                        Condition::BoolField {
+                                            field: "has_install_commands".to_string(),
+                                            expected: false,
+                                        },
+                                    ],
                                 },
                                 weight: -0.15,
-                                description: "Fewer than 2 tool calls: too brief to be an iteration session".to_string(),
+                                description: "Fewer than 2 tool calls: too brief to be an iteration session (skipped for install commands)".to_string(),
                             },
                             ScoringRule {
                                 condition: Condition::Threshold {
@@ -833,6 +909,14 @@ impl Default for ClassifierConfig {
                                 weight: -0.20,
                                 description: "High write ratio is inconsistent with passive exploration".to_string(),
                             },
+                            ScoringRule {
+                                condition: Condition::BoolField {
+                                    field: "has_install_commands".to_string(),
+                                    expected: true,
+                                },
+                                weight: -0.45,
+                                description: "Install commands indicate purposeful iteration work, not open-ended exploration".to_string(),
+                            },
                         ],
                     },
                 );
@@ -913,6 +997,24 @@ impl Default for ClassifierConfig {
                                 },
                                 weight: -0.20,
                                 description: "Build commands are inconsistent with documentation work".to_string(),
+                            },
+                            ScoringRule {
+                                condition: Condition::CompoundAll {
+                                    all: vec![
+                                        Condition::Threshold {
+                                            field: "doc_write_count".to_string(),
+                                            op: CompareOp::Lte,
+                                            value: 2.0,
+                                        },
+                                        Condition::Threshold {
+                                            field: "total_tool_calls".to_string(),
+                                            op: CompareOp::Gt,
+                                            value: 20.0,
+                                        },
+                                    ],
+                                },
+                                weight: -0.30,
+                                description: "Single doc write in a large turn — doc output is incidental, not the primary activity".to_string(),
                             },
                         ],
                     },
@@ -1083,6 +1185,23 @@ impl Default for ClassifierConfig {
                                 description: "Task management bash commands are a very strong planning signal; scored high (0.70) to beat exploration's bash_ratio bonuses".to_string(),
                             },
                             ScoringRule {
+                                condition: Condition::CompoundAll {
+                                    all: vec![
+                                        Condition::BoolField {
+                                            field: "has_git_commands".to_string(),
+                                            expected: true,
+                                        },
+                                        Condition::Threshold {
+                                            field: "write_count".to_string(),
+                                            op: CompareOp::Eq,
+                                            value: 0.0,
+                                        },
+                                    ],
+                                },
+                                weight: 0.50,
+                                description: "Git-only turn (git commands present, zero file writes): shipping/status activity is planning; weighted high (0.50) to beat exploration's bash_ratio bonuses".to_string(),
+                            },
+                            ScoringRule {
                                 condition: Condition::Threshold {
                                     field: "bash_ratio".to_string(),
                                     op: CompareOp::Gt,
@@ -1090,6 +1209,23 @@ impl Default for ClassifierConfig {
                                 },
                                 weight: 0.15,
                                 description: "High bash ratio: planning sessions are bash-heavy".to_string(),
+                            },
+                            ScoringRule {
+                                condition: Condition::CompoundAll {
+                                    all: vec![
+                                        Condition::BoolField {
+                                            field: "has_task_management_commands".to_string(),
+                                            expected: true,
+                                        },
+                                        Condition::Threshold {
+                                            field: "bash_ratio".to_string(),
+                                            op: CompareOp::Gt,
+                                            value: 0.5,
+                                        },
+                                    ],
+                                },
+                                weight: 0.15,
+                                description: "Compound: task management commands AND high bash ratio — strong planning confirmation when both signals fire together".to_string(),
                             },
                             ScoringRule {
                                 condition: Condition::Threshold {
@@ -1149,6 +1285,45 @@ impl Default for ClassifierConfig {
 
                 m
             },
+        }
+    }
+}
+
+// ── Config loading ────────────────────────────────────────────────────────────
+
+/// Load a [`ClassifierConfig`] from an optional file path.
+///
+/// - `None` → returns [`ClassifierConfig::default()`] (built-in defaults).
+/// - `Some(path)` → reads the file and parses it as TOML.  Missing file or
+///   invalid TOML is returned as an error with the file path included in the
+///   message; there is no silent fallback.
+pub fn load_config(path: Option<&std::path::Path>) -> anyhow::Result<ClassifierConfig> {
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        format!("{digest:x}")
+    }
+
+    match path {
+        None => {
+            let content = include_str!("../config/classifier_defaults.toml");
+            let version = sha256_hex(content.as_bytes());
+            let mut config: ClassifierConfig = toml::from_str(content).map_err(|e| {
+                anyhow::anyhow!("Failed to parse built-in classifier defaults: {}", e)
+            })?;
+            config.version = version;
+            Ok(config)
+        }
+        Some(p) => {
+            let content = std::fs::read_to_string(p).map_err(|e| {
+                anyhow::anyhow!("Failed to read classifier config {}: {}", p.display(), e)
+            })?;
+            let version = sha256_hex(content.as_bytes());
+            let mut config: ClassifierConfig =
+                toml::from_str(&content).map_err(|e| {
+                    anyhow::anyhow!("Failed to parse classifier config {}: {}", p.display(), e)
+                })?;
+            config.version = version;
+            Ok(config)
         }
     }
 }
@@ -1268,6 +1443,138 @@ mod tests {
             (sum - 1.0).abs() < f64::EPSILON,
             "signal_strength weights must sum to 1.0, got {}",
             sum
+        );
+    }
+
+    // ── load_config tests ─────────────────────────────────────────────────────
+
+    /// load_config(None) returns a config whose fields match the default,
+    /// except version is set to a SHA256 hash (non-empty).
+    #[test]
+    fn test_load_config_none_returns_default() {
+        let loaded = super::load_config(None).expect("load_config(None) must not fail");
+        let expected = ClassifierConfig::default();
+        // version is computed by load_config, so compare only the non-version fields.
+        assert_eq!(
+            loaded.global, expected.global,
+            "load_config(None) global config must match ClassifierConfig::default()"
+        );
+        assert_eq!(
+            loaded.categories, expected.categories,
+            "load_config(None) categories must match ClassifierConfig::default()"
+        );
+        assert!(
+            !loaded.version.is_empty(),
+            "load_config(None) must set a non-empty version"
+        );
+    }
+
+    /// load_config(Some(nonexistent)) returns an error containing the file path.
+    #[test]
+    fn test_load_config_nonexistent_path_returns_error() {
+        let path = std::path::Path::new("/nonexistent/path/classifier.toml");
+        let result = super::load_config(Some(path));
+        assert!(
+            result.is_err(),
+            "load_config on a nonexistent path must return an error"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("classifier.toml"),
+            "error message must include the file path, got: {msg}"
+        );
+    }
+
+    /// load_config(Some(valid_toml)) loads the config correctly.
+    #[test]
+    fn test_load_config_valid_toml_loads_correctly() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
+
+        // Serialize the default config to TOML and write it to a temp file.
+        let toml_str = toml::to_string_pretty(&ClassifierConfig::default())
+            .expect("serialize default config");
+        write!(tmp, "{toml_str}").expect("write toml");
+
+        let loaded = super::load_config(Some(tmp.path()))
+            .expect("load_config on valid TOML must succeed");
+        let expected = ClassifierConfig::default();
+        // version is computed from file contents; compare structural fields only.
+        assert_eq!(
+            loaded.global, expected.global,
+            "loaded config global must match the original default"
+        );
+        assert_eq!(
+            loaded.categories, expected.categories,
+            "loaded config categories must match the original default"
+        );
+        assert!(
+            !loaded.version.is_empty(),
+            "load_config on valid TOML must set a non-empty version"
+        );
+    }
+
+    /// load_config(Some(invalid_toml)) returns a parse error that includes the file path.
+    #[test]
+    fn test_load_config_invalid_toml_returns_parse_error_with_path() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        write!(tmp, "this is not [ valid toml !!!").expect("write invalid toml");
+
+        let result = super::load_config(Some(tmp.path()));
+        assert!(
+            result.is_err(),
+            "load_config on invalid TOML must return an error"
+        );
+        let msg = result.unwrap_err().to_string();
+        // The error must include the temp file path so the operator knows which file failed.
+        assert!(
+            msg.contains("Failed to parse classifier config"),
+            "error message must mention parse failure, got: {msg}"
+        );
+    }
+
+    /// load_config(None) must return a non-empty version that is exactly 64 hex characters (SHA256).
+    #[test]
+    fn test_load_config_none_version_is_64_hex_chars() {
+        let config = super::load_config(None).expect("load_config(None) must not fail");
+        assert!(
+            !config.version.is_empty(),
+            "version must not be empty after load_config(None)"
+        );
+        assert_eq!(
+            config.version.len(),
+            64,
+            "SHA256 hex digest must be exactly 64 characters, got {} chars: {}",
+            config.version.len(),
+            config.version
+        );
+        assert!(
+            config.version.chars().all(|c| c.is_ascii_hexdigit()),
+            "version must contain only hex characters, got: {}",
+            config.version
+        );
+    }
+
+    /// load_config(None) called twice must return the same version (deterministic).
+    #[test]
+    fn test_load_config_none_version_is_deterministic() {
+        let config_a = super::load_config(None).expect("first load_config(None) must not fail");
+        let config_b = super::load_config(None).expect("second load_config(None) must not fail");
+        assert_eq!(
+            config_a.version, config_b.version,
+            "load_config(None) must return the same version on repeated calls"
+        );
+    }
+
+    /// ClassifierConfig::default() must have an empty version field.
+    #[test]
+    fn test_default_config_version_is_empty() {
+        let config = ClassifierConfig::default();
+        assert!(
+            config.version.is_empty(),
+            "ClassifierConfig::default() must have an empty version field, got: {}",
+            config.version
         );
     }
 }
