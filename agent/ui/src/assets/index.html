@@ -472,8 +472,8 @@ function buildSessionsHTML(data) {
   // Sort by review completion percentage if requested
   if (state.sessionSortByReview) {
     sessions = sessions.slice().sort((a, b) => {
-      const ra = state.sessionReviewCounts[a.id];
-      const rb = state.sessionReviewCounts[b.id];
+      const ra = a.review_stats;
+      const rb = b.review_stats;
       const pa = ra && ra.total > 0 ? ra.reviewed / ra.total : -1;
       const pb = rb && rb.total > 0 ? rb.reviewed / rb.total : -1;
       return pa - pb; // ascending: least reviewed first
@@ -489,18 +489,13 @@ function buildSessionsHTML(data) {
     const badge = categoryBadge(dom);
     const statusBadge = sessionStatusBadge(s.status || 'active');
 
-    // Review column
-    const rc = state.sessionReviewCounts[s.id];
-    let reviewCell;
-    if (rc) {
-      const needsReview = rc.reviewed === 0 && rc.total > 0;
-      const dot = needsReview
-        ? `<span class="needs-review" aria-label="needs review" title="No turns reviewed yet"></span>`
-        : '';
-      reviewCell = `${rc.reviewed}/${rc.total}${dot}`;
-    } else {
-      reviewCell = `<span style="color:#bbb" title="Open session to load review data">—</span>`;
-    }
+    // Review column — always available from API response
+    const rc = s.review_stats;
+    const needsReview = rc.reviewed === 0 && rc.total > 0;
+    const dot = needsReview
+      ? `<span class="needs-review" aria-label="needs review" title="No turns reviewed yet"></span>`
+      : '';
+    const reviewCell = `${rc.reviewed}/${rc.total}${dot}`;
 
     return `<tr class="clickable" data-session-id="${escHtml(s.id)}">
       <td><code title="${escHtml(s.id)}">${sid}</code></td>
@@ -735,6 +730,7 @@ function renderTurns(app) {
     const confidence = cls ? `${(cls.confidence * 100).toFixed(0)}%` : '—';
     const tools = t.tool_stats?.total_tool_calls ?? 0;
     const writes = t.tool_stats?.write_ratio != null ? `${(t.tool_stats.write_ratio * 100).toFixed(0)}%w` : '';
+    const agentCount = t.tool_stats?.agent_invocation_count ?? 0;
     const files = t.tool_stats?.unique_file_count ?? 0;
     const dur = t.duration_ms != null ? `${(t.duration_ms / 1000).toFixed(1)}s` : '—';
     const statusBadge = turnStatusBadge(t.status || 'active');
@@ -764,7 +760,7 @@ function renderTurns(app) {
       <td>${confidence}</td>
       <td>${buildHumanLabelSelect(t.id, humanCatId)}${disagreementIcon}</td>
       <td>${aiLabelCell}</td>
-      <td>${tools} calls${writes ? ' · ' + escHtml(writes) : ''}</td>
+      <td>${tools} calls${writes ? ' · ' + escHtml(writes) : ''}${agentCount > 0 ? ' · ' + agentCount + 'a' : ''}</td>
       <td>${files} files</td>
       <td>${escHtml(dur)}</td>
       <td>${statusBadge}</td>
@@ -898,6 +894,7 @@ function renderTurnDetail(app) {
   const aiCls = turn.ai_classification;
 
   // Tool stats pairs
+  const agentInvocations = ts.agent_invocation_count ?? 0;
   const toolStatRows = [
     ['Total tool calls', ts.total_tool_calls ?? 0],
     ['Write ratio', ts.write_ratio != null ? `${(ts.write_ratio * 100).toFixed(1)}%` : '—'],
@@ -907,6 +904,7 @@ function renderTurnDetail(app) {
     ['Lines changed', ts.total_lines_changed ?? 0],
     ['Has test commands', ts.has_test_commands ? 'yes' : 'no'],
     ['Has build commands', ts.has_build_commands ? 'yes' : 'no'],
+    ...(agentInvocations > 0 ? [['Agent dispatches', agentInvocations]] : []),
   ];
 
   // Tool counts breakdown
@@ -935,22 +933,24 @@ function renderTurnDetail(app) {
       </div>
       <div style="font-size:12px;color:#666">${(c.confidence * 100).toFixed(1)}% confidence</div>
       ${c.notes ? `<div style="font-size:12px;color:#555;margin-top:4px;font-style:italic">${escHtml(c.notes)}</div>` : ''}
+      <div style="font-size:11px;color:#aaa;margin-top:4px;font-family:monospace">v:${c.classifier_version ? escHtml(c.classifier_version) : 'unknown'}</div>
       ${extraNote || ''}
     </div>`;
   }
 
-  const clsHTML = cls ? `
+  const hasAnyClassification = cls || aiCls || humanCls;
+  const clsHTML = hasAnyClassification ? `
     <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px">
       ${classificationCard('Heuristic', cls, '')}
       ${classificationCard('AI', aiCls, '')}
       ${classificationCard('Human', humanCls, '')}
     </div>
-    ${cls.runner_up_category_id ? `<div style="font-size:12px;color:#888;margin-bottom:8px">Runner-up: ${categoryBadge(cls.runner_up_category_id)} ${(cls.runner_up_confidence * 100).toFixed(1)}%</div>` : ''}
-    ${cls.evidence && cls.evidence.length ? `
+    ${cls?.runner_up_category_id ? `<div style="font-size:12px;color:#888;margin-bottom:8px">Runner-up: ${categoryBadge(cls.runner_up_category_id)} ${(cls.runner_up_confidence * 100).toFixed(1)}%</div>` : ''}
+    ${cls?.evidence?.length ? `
       <div style="font-size:12px;color:#888;margin-bottom:4px">Heuristic evidence:</div>
       <ul class="evidence-list">
         ${cls.evidence.map(e => `<li>${escHtml(e)}</li>`).join('')}
-      </ul>` : '<p style="font-size:13px;color:#888">No evidence recorded.</p>'}
+      </ul>` : ''}
   ` : '<p style="font-size:13px;color:#888">No classification.</p>';
 
   // File refs table
@@ -1112,6 +1112,8 @@ function bindReviewSectionEvents(app, turn) {
           cached.human_classification = state.selectedTurn.human_classification;
         }
       }
+      // Update review progress bar and session cache
+      updateReviewProgress();
       // Show confirmation
       statusEl.textContent = 'Saved';
       statusEl.style.opacity = '1';
@@ -1324,7 +1326,7 @@ const SESSION_STATUS_STYLES = {
 
 const TURN_STATUS_STYLES = {
   ...SESSION_STATUS_STYLES,
-  user_interrupt: { bg: '#ede9fe', fg: '#5b21b6' },
+  user_interrupt: { bg: '#e0f2fe', fg: '#0369a1' },
 };
 
 function sessionStatusBadge(status) {

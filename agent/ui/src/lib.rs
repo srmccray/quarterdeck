@@ -284,6 +284,7 @@ pub struct ClassificationResponse {
     pub runner_up_confidence: Option<f64>,
     pub evidence: Vec<String>,
     pub notes: Option<String>,
+    pub classifier_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -676,6 +677,13 @@ pub(crate) mod handlers {
             runner_up_confidence: c.runner_up_confidence,
             evidence: c.evidence,
             notes: c.notes,
+            classifier_version: c.classifier_version.as_ref().map(|v| {
+                if v.len() >= 12 {
+                    v[..12].to_string()
+                } else {
+                    v.clone()
+                }
+            }),
         }
     }
 
