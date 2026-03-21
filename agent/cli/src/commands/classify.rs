@@ -29,7 +29,7 @@ pub async fn run(
             Some(p) => eprintln!("Using classifier config: {}", p.display()),
             None => eprintln!("Using default classifier config"),
         }
-        eprintln!("Classifier version: {}", &config.version[..12]);
+        eprintln!("Classifier version: {}", &config.version[..config.version.len().min(12)]);
     }
 
     let agent = CoreAgent::new(data_dir.to_path_buf()).await?;

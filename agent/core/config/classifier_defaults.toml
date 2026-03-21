@@ -18,6 +18,11 @@
 #     tool_count_threshold, compound_all, compound_any, compound_none,
 #     doc_write_ratio_tier, search_ratio_threshold, tool_pair_count_threshold
 
+# ── Version ───────────────────────────────────────────────────────────────────
+# Human-readable version label. Bump this when you change scoring rules.
+# If omitted, a SHA256 content hash is used instead.
+version = "0.0.1"
+
 # ── Global parameters ─────────────────────────────────────────────────────────
 #
 # These affect all categories and the final confidence formula.
@@ -49,6 +54,15 @@ discussion_confidence = 0.7
 # falling below the confidence threshold solely because of low event count.
 doc_scale_floor_score_threshold = 0.45
 doc_scale_floor_min_events = 5
+
+# Runner-up promotion threshold:
+# When the primary category is demoted to "unclassified" (confidence below
+# confidence_threshold), the winner's raw score is compared to this threshold.
+# If the raw score is >= runner_up_promotion_threshold, the winner is promoted
+# back to the primary category at exactly confidence_threshold confidence.
+# This recovers strong-signal turns that fall below the threshold only because
+# of low event count.  Set to 1.0 to disable promotion.  Default: 0.70.
+runner_up_promotion_threshold = 0.70
 
 # ── Scale factor table ────────────────────────────────────────────────────────
 #
@@ -138,7 +152,8 @@ factor = 1.0   # 13+ tool calls: full confidence weight
 #
 # Boolean ToolStats fields available in `bool_field`:
 #   has_test_commands, has_build_commands, has_doc_reads, has_doc_writes,
-#   has_test_file_refs, has_task_management_commands, has_errors
+#   has_test_file_refs, has_task_management_commands, has_git_commands, has_errors,
+#   has_install_commands
 #
 # Comparison operators (op values): gt, gte, lt, lte, eq
 
@@ -231,6 +246,25 @@ type = "bool_field"
 field = "has_build_commands"
 expected = true
 
+[[categories.documentation.rules]]
+weight = -0.3
+description = "Single doc write in a large turn — doc output is incidental, not the primary activity"
+
+[categories.documentation.rules.condition]
+type = "compound_all"
+
+[[categories.documentation.rules.condition.all]]
+type = "threshold"
+field = "doc_write_count"
+op = "lte"
+value = 2.0
+
+[[categories.documentation.rules.condition.all]]
+type = "threshold"
+field = "total_tool_calls"
+op = "gt"
+value = 20.0
+
 
 # ── testing ───────────────────────────────────────────────────────────────────
 #
@@ -309,10 +343,46 @@ field = "has_task_management_commands"
 expected = true
 
 [[categories.planning.rules]]
+weight = 0.50
+description = "Git-only turn (git commands present, zero file writes): shipping/status activity is planning; weighted high (0.50) to beat exploration's bash_ratio bonuses"
+
+[categories.planning.rules.condition]
+type = "compound_all"
+
+[[categories.planning.rules.condition.all]]
+type = "bool_field"
+field = "has_git_commands"
+expected = true
+
+[[categories.planning.rules.condition.all]]
+type = "threshold"
+field = "write_count"
+op = "eq"
+value = 0.0
+
+[[categories.planning.rules]]
 weight = 0.15
 description = "High bash ratio: planning sessions are bash-heavy"
 
 [categories.planning.rules.condition]
+type = "threshold"
+field = "bash_ratio"
+op = "gt"
+value = 0.5
+
+[[categories.planning.rules]]
+weight = 0.15
+description = "Compound: task management commands AND high bash ratio — strong planning confirmation when both signals fire together"
+
+[categories.planning.rules.condition]
+type = "compound_all"
+
+[[categories.planning.rules.condition.all]]
+type = "bool_field"
+field = "has_task_management_commands"
+expected = true
+
+[[categories.planning.rules.condition.all]]
 type = "threshold"
 field = "bash_ratio"
 op = "gt"
@@ -486,6 +556,17 @@ type = "threshold"
 field = "doc_write_ratio"
 op = "gt"
 value = 0.8
+
+[[categories.generation.rules]]
+weight = 0.20
+description = "Multiple new files created (Write >= 2) with many lines changed: strong greenfield generation signal"
+
+[categories.generation.rules.condition]
+type = "compound_all"
+all = [
+  { type = "tool_count_threshold", tool = "Write", op = "gte", value = 2 },
+  { type = "threshold", field = "total_lines_changed", op = "gt", value = 100.0 },
+]
 
 
 # ── code_review ───────────────────────────────────────────────────────────────
@@ -819,6 +900,15 @@ field = "write_ratio"
 op = "gt"
 value = 0.4
 
+[[categories.exploration.rules]]
+weight = -0.45
+description = "Install commands indicate purposeful iteration work, not open-ended exploration"
+
+[categories.exploration.rules.condition]
+type = "bool_field"
+field = "has_install_commands"
+expected = true
+
 
 # ── iteration ─────────────────────────────────────────────────────────────────
 #
@@ -887,23 +977,65 @@ value = 4.0
 
 [[categories.iteration.rules]]
 weight = -0.2
-description = "Very low write ratio: not doing meaningful edits"
+description = "Very low write ratio: not doing meaningful edits (skipped for install commands)"
 
 [categories.iteration.rules.condition]
+type = "compound_all"
+
+[[categories.iteration.rules.condition.all]]
 type = "threshold"
 field = "write_ratio"
 op = "lt"
 value = 0.1
 
+[[categories.iteration.rules.condition.all]]
+type = "bool_field"
+field = "has_install_commands"
+expected = false
+
 [[categories.iteration.rules]]
 weight = -0.15
-description = "Fewer than 2 tool calls: too brief to be an iteration session"
+description = "Fewer than 2 tool calls: too brief to be an iteration session (skipped for install commands)"
 
 [categories.iteration.rules.condition]
+type = "compound_all"
+
+[[categories.iteration.rules.condition.all]]
 type = "threshold"
 field = "total_tool_calls"
 op = "lt"
 value = 2.0
+
+[[categories.iteration.rules.condition.all]]
+type = "bool_field"
+field = "has_install_commands"
+expected = false
+
+[[categories.iteration.rules]]
+weight = 0.70
+description = "Install commands: deploying a built artifact (cargo install, make install, npm install, pip install)"
+
+[categories.iteration.rules.condition]
+type = "bool_field"
+field = "has_install_commands"
+expected = true
+
+[[categories.iteration.rules]]
+weight = 0.3
+description = "Install and build commands together: building and installing as part of an iteration cycle"
+
+[categories.iteration.rules.condition]
+type = "compound_all"
+
+[[categories.iteration.rules.condition.all]]
+type = "bool_field"
+field = "has_install_commands"
+expected = true
+
+[[categories.iteration.rules.condition.all]]
+type = "bool_field"
+field = "has_build_commands"
+expected = true
 
 [[categories.iteration.rules]]
 weight = -0.1

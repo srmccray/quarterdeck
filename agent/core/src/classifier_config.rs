@@ -1306,23 +1306,26 @@ pub fn load_config(path: Option<&std::path::Path>) -> anyhow::Result<ClassifierC
     match path {
         None => {
             let content = include_str!("../config/classifier_defaults.toml");
-            let version = sha256_hex(content.as_bytes());
             let mut config: ClassifierConfig = toml::from_str(content).map_err(|e| {
                 anyhow::anyhow!("Failed to parse built-in classifier defaults: {}", e)
             })?;
-            config.version = version;
+            // Use explicit version from TOML if set, otherwise fall back to content hash.
+            if config.version.is_empty() {
+                config.version = sha256_hex(content.as_bytes());
+            }
             Ok(config)
         }
         Some(p) => {
             let content = std::fs::read_to_string(p).map_err(|e| {
                 anyhow::anyhow!("Failed to read classifier config {}: {}", p.display(), e)
             })?;
-            let version = sha256_hex(content.as_bytes());
             let mut config: ClassifierConfig =
                 toml::from_str(&content).map_err(|e| {
                     anyhow::anyhow!("Failed to parse classifier config {}: {}", p.display(), e)
                 })?;
-            config.version = version;
+            if config.version.is_empty() {
+                config.version = sha256_hex(content.as_bytes());
+            }
             Ok(config)
         }
     }
