@@ -37,6 +37,8 @@ struct ExportRecord {
     turn_ordinal: i64,
     heuristic_category: String,
     heuristic_confidence: f64,
+    /// SHA256 hash of the classifier config that produced this label.
+    heuristic_classifier_version: Option<String>,
     human_category: Option<String>,
     human_notes: Option<String>,
     /// `true` / `false` / `null` serialised as bool for JSON; as
@@ -83,6 +85,7 @@ pub async fn run(
             turn_ordinal: r.turn_ordinal,
             heuristic_category: r.heuristic_category,
             heuristic_confidence: r.heuristic_confidence,
+            heuristic_classifier_version: r.heuristic_classifier_version,
             human_category: r.human_category,
             human_notes: r.human_notes,
             agreement: r.agreement,

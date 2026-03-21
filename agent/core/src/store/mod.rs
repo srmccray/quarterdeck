@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
 use uuid::Uuid;
 
@@ -64,6 +65,8 @@ pub struct ClassificationExportRow {
     /// Heuristic category slug (always present — every completed turn is classified).
     pub heuristic_category: String,
     pub heuristic_confidence: f64,
+    /// SHA256 hash of the classifier config that produced this label.
+    pub heuristic_classifier_version: Option<String>,
 
     /// Human-supplied category, if the turn has been reviewed.
     pub human_category: Option<String>,
@@ -92,6 +95,32 @@ pub struct ClassificationExportRow {
     /// Evidence strings from the heuristic classification, serialised as a
     /// JSON array.  Consumers may parse or treat as an opaque string.
     pub evidence: String,
+}
+
+/// Per-version accuracy statistics comparing heuristic labels against ground truth.
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionAccuracy {
+    /// The classifier config version (SHA256 hash), or "unknown" for pre-migration data.
+    pub classifier_version: String,
+    /// Total turns classified by this version that also have a ground truth label.
+    pub total_turns: i64,
+    /// Number of turns where heuristic category matches ground truth.
+    pub agreement_count: i64,
+    /// agreement_count / total_turns as a ratio in [0.0, 1.0].
+    pub agreement_rate: f64,
+    /// Average heuristic confidence for turns classified by this version.
+    pub avg_confidence: f64,
+}
+
+/// A single cell in a confusion matrix.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfusionEntry {
+    /// The heuristic-predicted category.
+    pub predicted: String,
+    /// The ground truth category (human label, or AI label if no human label).
+    pub actual: String,
+    /// Number of turns with this (predicted, actual) pair.
+    pub count: i64,
 }
 
 impl Store {
@@ -1197,7 +1226,8 @@ impl Store {
                 t.tool_stats      AS tool_stats_json,
                 heur.category_id  AS heuristic_category,
                 heur.confidence   AS heuristic_confidence,
-                heur.evidence     AS heuristic_evidence,
+                heur.evidence          AS heuristic_evidence,
+                heur.classifier_version AS heuristic_classifier_version,
                 human.category_id AS human_category,
                 human.notes       AS human_notes,
                 ai.category_id    AS ai_category,
@@ -1248,6 +1278,8 @@ impl Store {
                 let heuristic_confidence: f64 = r.try_get("heuristic_confidence")?;
                 let evidence_raw: Option<String> = r.try_get("heuristic_evidence")?;
                 let evidence = evidence_raw.unwrap_or_else(|| "[]".to_string());
+                let heuristic_classifier_version: Option<String> =
+                    r.try_get("heuristic_classifier_version")?;
 
                 let human_category: Option<String> = r.try_get("human_category")?;
                 let human_notes: Option<String> = r.try_get("human_notes")?;
@@ -1269,6 +1301,7 @@ impl Store {
                     turn_ordinal: r.try_get("turn_ordinal")?,
                     heuristic_category,
                     heuristic_confidence,
+                    heuristic_classifier_version,
                     human_category,
                     human_notes,
                     agreement,
