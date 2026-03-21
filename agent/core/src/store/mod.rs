@@ -1594,6 +1594,103 @@ impl Store {
             unclassified_turns,
         })
     }
+
+    // ── Accuracy metrics ──────────────────────────────────────────────────────
+
+    /// Compute agreement rate between heuristic classifications and ground truth
+    /// (human labels preferred, AI labels as fallback), grouped by classifier version.
+    ///
+    /// Only turns that have both a heuristic classification AND at least one
+    /// ground truth label (human or AI) are included.
+    pub async fn accuracy_by_version(&self) -> Result<Vec<VersionAccuracy>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                COALESCE(heur.classifier_version, 'unknown') AS classifier_version,
+                COUNT(*) AS total_turns,
+                SUM(CASE
+                    WHEN heur.category_id = COALESCE(human.category_id, ai.category_id)
+                    THEN 1 ELSE 0
+                END) AS agreement_count,
+                AVG(heur.confidence) AS avg_confidence
+            FROM classifications heur
+            LEFT JOIN classifications human
+                ON human.turn_id = heur.turn_id AND human.method = 'human'
+            LEFT JOIN classifications ai
+                ON ai.turn_id = heur.turn_id AND ai.method = 'ai'
+            WHERE heur.method = 'heuristic'
+                AND (human.id IS NOT NULL OR ai.id IS NOT NULL)
+            GROUP BY COALESCE(heur.classifier_version, 'unknown')
+            ORDER BY classifier_version ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("querying accuracy by version")?;
+
+        rows.into_iter()
+            .map(|r| {
+                use sqlx::Row;
+                let total: i64 = r.try_get("total_turns")?;
+                let agreed: i64 = r.try_get("agreement_count")?;
+                let rate = if total > 0 {
+                    agreed as f64 / total as f64
+                } else {
+                    0.0
+                };
+                Ok(VersionAccuracy {
+                    classifier_version: r.try_get("classifier_version")?,
+                    total_turns: total,
+                    agreement_count: agreed,
+                    agreement_rate: rate,
+                    avg_confidence: r.try_get("avg_confidence")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Return a confusion matrix for a specific classifier version.
+    ///
+    /// Each entry represents a (predicted, actual) pair with its count.
+    /// Ground truth is the human label if available, otherwise the AI label.
+    pub async fn confusion_matrix_by_version(
+        &self,
+        classifier_version: &str,
+    ) -> Result<Vec<ConfusionEntry>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                heur.category_id AS predicted,
+                COALESCE(human.category_id, ai.category_id) AS actual,
+                COUNT(*) AS count
+            FROM classifications heur
+            LEFT JOIN classifications human
+                ON human.turn_id = heur.turn_id AND human.method = 'human'
+            LEFT JOIN classifications ai
+                ON ai.turn_id = heur.turn_id AND ai.method = 'ai'
+            WHERE heur.method = 'heuristic'
+                AND COALESCE(heur.classifier_version, 'unknown') = ?
+                AND (human.id IS NOT NULL OR ai.id IS NOT NULL)
+            GROUP BY heur.category_id, COALESCE(human.category_id, ai.category_id)
+            ORDER BY count DESC
+            "#,
+        )
+        .bind(classifier_version)
+        .fetch_all(&self.pool)
+        .await
+        .context("querying confusion matrix by version")?;
+
+        rows.into_iter()
+            .map(|r| {
+                use sqlx::Row;
+                Ok(ConfusionEntry {
+                    predicted: r.try_get("predicted")?,
+                    actual: r.try_get("actual")?,
+                    count: r.try_get("count")?,
+                })
+            })
+            .collect()
+    }
 }
 
 // ── Row construction helpers ──────────────────────────────────────────────────
@@ -2371,5 +2468,28 @@ mod tests {
         } else {
             panic!("wrong variant after roundtrip");
         }
+    }
+
+    #[tokio::test]
+    async fn test_accuracy_by_version_empty_returns_empty() {
+        let store = make_store().await;
+        let result = store.accuracy_by_version().await.unwrap();
+        assert!(
+            result.is_empty(),
+            "fresh store with no classifications should return empty accuracy vec"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_confusion_matrix_by_version_empty_returns_empty() {
+        let store = make_store().await;
+        let result = store
+            .confusion_matrix_by_version("unknown")
+            .await
+            .unwrap();
+        assert!(
+            result.is_empty(),
+            "fresh store with no classifications should return empty confusion matrix"
+        );
     }
 }
