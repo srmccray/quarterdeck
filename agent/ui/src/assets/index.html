@@ -933,7 +933,7 @@ function renderTurnDetail(app) {
       </div>
       <div style="font-size:12px;color:#666">${(c.confidence * 100).toFixed(1)}% confidence</div>
       ${c.notes ? `<div style="font-size:12px;color:#555;margin-top:4px;font-style:italic">${escHtml(c.notes)}</div>` : ''}
-      <div style="font-size:11px;color:#aaa;margin-top:4px;font-family:monospace">v:${c.classifier_version ? escHtml(c.classifier_version) : 'unknown'}</div>
+      ${c.method === 'heuristic' ? `<div style="font-size:11px;color:#aaa;margin-top:4px;font-family:monospace">v:${c.classifier_version || 'unknown'}</div>` : ''}
       ${extraNote || ''}
     </div>`;
   }
