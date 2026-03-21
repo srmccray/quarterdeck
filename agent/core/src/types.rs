@@ -204,6 +204,18 @@ pub struct ToolStats {
     /// with a domain noun (issue, task, ticket, epic, sprint, backlog, tack, etc.).
     pub has_task_management_commands: bool,
 
+    /// Whether any Bash command was a git operation (push, pull, commit, status,
+    /// log, diff, fetch, merge, rebase, checkout, branch, stash, tag, show).
+    /// Detection: bash_command starts with "git ".
+    #[serde(default)]
+    pub has_git_commands: bool,
+
+    /// Whether any Bash command was a package install operation.
+    /// Detection: command starts with or contains "cargo install", "make install",
+    /// "npm install", or "pip install".
+    #[serde(default)]
+    pub has_install_commands: bool,
+
     /// Whether any tool invocation in this turn had errors.
     pub has_errors: bool,
 
@@ -212,6 +224,13 @@ pub struct ToolStats {
 
     /// Total lines changed (write + create actions).
     pub total_lines_changed: i32,
+
+    /// Number of Agent tool invocations in this turn.
+    /// Counts subagent dispatches from the primary Claude Code session.
+    /// Only the invocation count is available — agent type and prompt are
+    /// not exposed in the PostToolUse hook payload.
+    #[serde(default)]
+    pub agent_invocation_count: u32,
 }
 
 // ── Domain row types (for store queries) ─────────────────────────────────────
@@ -264,6 +283,7 @@ pub struct Classification {
     pub runner_up_confidence: Option<f64>,
     pub evidence: Vec<String>,
     pub notes: Option<String>,
+    pub classifier_version: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -326,5 +346,17 @@ mod tests {
         assert!(!stats.has_task_management_commands);
         assert_eq!(stats.doc_write_ratio, 0.0);
         assert_eq!(stats.doc_write_count, 0);
+        assert_eq!(
+            stats.agent_invocation_count, 0,
+            "agent_invocation_count must default to 0 when absent from JSON"
+        );
+        assert!(
+            !stats.has_git_commands,
+            "has_git_commands must default to false when absent from JSON"
+        );
+        assert!(
+            !stats.has_install_commands,
+            "has_install_commands must default to false when absent from JSON"
+        );
     }
 }

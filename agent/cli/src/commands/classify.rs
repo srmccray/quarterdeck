@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use quarterdeck_core::agent::CoreAgent;
 use quarterdeck_core::classifier;
+use quarterdeck_core::classifier_config::{load_config, ClassifierConfig};
 use serde_json::json;
 
 /// Run the `classify` command.
@@ -11,7 +12,25 @@ use serde_json::json;
 /// Re-runs the heuristic classifier against turns that are not yet classified
 /// (default) or against all turns when `reclassify` is true.  Prints a summary
 /// of the results.
-pub async fn run(data_dir: &Path, reclassify: bool, dry_run: bool, json: bool) -> Result<()> {
+///
+/// `classifier_config_path`: optional path to a TOML [`ClassifierConfig`] file.
+/// `None` uses built-in defaults.  An invalid or missing file is a hard error.
+pub async fn run(
+    data_dir: &Path,
+    reclassify: bool,
+    dry_run: bool,
+    json: bool,
+    classifier_config_path: Option<&Path>,
+) -> Result<()> {
+    let config: ClassifierConfig = load_config(classifier_config_path)?;
+
+    if !json {
+        match classifier_config_path {
+            Some(p) => eprintln!("Using classifier config: {}", p.display()),
+            None => eprintln!("Using default classifier config"),
+        }
+    }
+
     let agent = CoreAgent::new(data_dir.to_path_buf()).await?;
     let acc = agent.store().lock().await;
 
@@ -57,7 +76,7 @@ pub async fn run(data_dir: &Path, reclassify: bool, dry_run: bool, json: bool) -
         }
 
         processed += 1;
-        let result = classifier::classify(&turn.tool_stats);
+        let result = classifier::classify_with_config(&turn.tool_stats, &config);
 
         if !dry_run {
             let evidence_vec = vec![result.evidence.clone()];
@@ -71,6 +90,7 @@ pub async fn run(data_dir: &Path, reclassify: bool, dry_run: bool, json: bool) -
                     result.runner_up_confidence.map(|c| c as f64),
                     &evidence_vec,
                     None,
+                    Some(&config.version),
                 )
                 .await?;
         }
@@ -159,7 +179,7 @@ mod tests {
     #[tokio::test]
     async fn test_classify_empty_store_exits_cleanly() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        run(tmp.path(), false, false, false)
+        run(tmp.path(), false, false, false, None)
             .await
             .expect("classify on empty store");
     }
@@ -169,10 +189,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         // Two runs: dry_run=true should not cause the second run to see
         // "already classified" turns.
-        run(tmp.path(), false, true, false)
+        run(tmp.path(), false, true, false, None)
             .await
             .expect("dry run 1");
-        run(tmp.path(), false, true, false)
+        run(tmp.path(), false, true, false, None)
             .await
             .expect("dry run 2");
     }
@@ -180,8 +200,37 @@ mod tests {
     #[tokio::test]
     async fn test_classify_json_output_empty_store() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        run(tmp.path(), false, false, true)
+        run(tmp.path(), false, false, true, None)
             .await
             .expect("classify json");
+    }
+
+    /// classify command accepts a valid TOML config file and runs without error.
+    #[tokio::test]
+    async fn test_classify_with_valid_config_file_runs_cleanly() {
+        use std::io::Write;
+        let data_tmp = tempfile::tempdir().expect("data tempdir");
+        let mut config_file = tempfile::NamedTempFile::new().expect("config tempfile");
+        let toml_str = toml::to_string_pretty(
+            &quarterdeck_core::classifier_config::ClassifierConfig::default(),
+        )
+        .expect("serialize default config");
+        write!(config_file, "{toml_str}").expect("write config");
+
+        run(data_tmp.path(), false, false, false, Some(config_file.path()))
+            .await
+            .expect("classify with valid config file");
+    }
+
+    /// classify command returns an error when the config file does not exist.
+    #[tokio::test]
+    async fn test_classify_with_nonexistent_config_returns_error() {
+        let data_tmp = tempfile::tempdir().expect("data tempdir");
+        let bad_path = std::path::Path::new("/nonexistent/classifier.toml");
+        let result = run(data_tmp.path(), false, false, false, Some(bad_path)).await;
+        assert!(
+            result.is_err(),
+            "classify with nonexistent config must return an error"
+        );
     }
 }

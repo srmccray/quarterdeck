@@ -729,6 +729,7 @@ pub fn update_tool_stats(stats: &mut ToolStats, payload: &PostToolUsePayload) {
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => stats.write_count += 1,
         "Read" => stats.read_count += 1,
         "Bash" => stats.bash_count += 1,
+        "Agent" => stats.agent_invocation_count += 1,
         _ => {}
     }
 
@@ -753,6 +754,12 @@ pub fn update_tool_stats(stats: &mut ToolStats, payload: &PostToolUsePayload) {
             }
             if is_task_management_command(cmd) {
                 stats.has_task_management_commands = true;
+            }
+            if is_git_command(cmd) {
+                stats.has_git_commands = true;
+            }
+            if is_install_command(cmd) {
+                stats.has_install_commands = true;
             }
         }
     }
@@ -789,6 +796,22 @@ pub fn is_interrupt_prompt(prompt: &str) -> bool {
 ///
 /// Returns `Some(extracted_message)` when this pattern is detected, `None` otherwise.
 /// Must be checked BEFORE `is_system_prompt` because the wrapper starts with `<system-reminder>`.
+///
+/// # Hook Limitation
+///
+/// This function only captures mid-turn engineer messages in the case where the engineer
+/// sends a follow-up prompt AFTER the agent finishes the interrupted turn.  Claude Code
+/// does NOT fire a `UserPromptSubmit` hook for mid-turn messages at the time they are
+/// typed — it injects them silently into the conversation context via the
+/// `<system-reminder>` block.  The wrapped message only becomes visible to quarterdeck
+/// when it surfaces in the NEXT `UserPromptSubmit` event (i.e., the prompt that arrives
+/// after the agent has completed the current task and the engineer submits another
+/// message).
+///
+/// As a result, if the agent finishes the current turn and the engineer does NOT send
+/// any further message, the mid-turn interrupt is never surfaced in a hook payload and
+/// is permanently invisible to quarterdeck.  This is a Claude Code hook API limitation
+/// and cannot be addressed without a new hook point from Claude Code.
 pub fn extract_user_interrupt(prompt: &str) -> Option<String> {
     let trimmed = prompt.trim();
     if !trimmed.starts_with("<system-reminder>") {
@@ -978,6 +1001,33 @@ pub fn is_task_management_command(command: &str) -> bool {
     }
 
     false
+}
+
+/// Returns `true` if the bash command is a git operation.
+///
+/// Detection: the command (after trimming leading whitespace) starts with "git ".
+/// This covers all git subcommands: push, pull, commit, status, log, diff,
+/// fetch, merge, rebase, checkout, branch, stash, tag, show, add, reset, etc.
+pub fn is_git_command(command: &str) -> bool {
+    let trimmed = command.trim_start();
+    trimmed.starts_with("git ")
+        || trimmed == "git"
+}
+
+/// Returns `true` if the bash command is a package install operation.
+///
+/// Detection: the command contains "cargo install", "make install",
+/// "npm install", or "pip install". These indicate the engineer is
+/// installing a built artifact rather than just building it.
+pub fn is_install_command(cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    let patterns = [
+        "cargo install",
+        "make install",
+        "npm install",
+        "pip install",
+    ];
+    patterns.iter().any(|p| cmd.contains(p))
 }
 
 /// Returns `true` if the path looks like a documentation file.
@@ -1999,6 +2049,38 @@ mod tests {
         assert!(!stats.has_build_commands, "has_build_commands should be false for cargo test");
     }
 
+    #[test]
+    fn test_update_tool_stats_agent_tool_increments_agent_invocation_count() {
+        let mut stats = ToolStats::default();
+        let agent_payload = PostToolUsePayload {
+            tool_name: "Agent".to_string(),
+            tool_use_id: Some("toolu_01Pp8sH8JR1JiRoJdVjUte73".to_string()),
+            file_references: vec![],
+            lines_added: None,
+            lines_removed: None,
+            bash_command: None,
+            succeeded: true,
+            has_errors: false,
+            result_summary: None,
+        };
+
+        update_tool_stats(&mut stats, &agent_payload);
+        assert_eq!(
+            stats.agent_invocation_count, 1,
+            "agent_invocation_count should be 1 after one Agent tool call"
+        );
+        assert_eq!(stats.total_tool_calls, 1, "total_tool_calls should still count Agent");
+        assert_eq!(stats.write_count, 0, "write_count must not increment for Agent");
+        assert_eq!(stats.read_count, 0, "read_count must not increment for Agent");
+        assert_eq!(stats.bash_count, 0, "bash_count must not increment for Agent");
+
+        update_tool_stats(&mut stats, &agent_payload);
+        assert_eq!(
+            stats.agent_invocation_count, 2,
+            "agent_invocation_count should accumulate across multiple Agent calls"
+        );
+    }
+
     /// Regression test: PostToolUse events must be persisted to the `events` table
     /// even when no prior in-memory session state exists.
     ///
@@ -2513,6 +2595,7 @@ mod tests {
                     result.runner_up_category.as_deref(),
                     result.runner_up_confidence.map(|c| c as f64),
                     std::slice::from_ref(&result.evidence),
+                    None,
                     None,
                 )
                 .await
@@ -3445,6 +3528,201 @@ mod tests {
         assert!(
             !is_task_management_command("show backlog"),
             "domain noun without matching action should return false"
+        );
+    }
+
+    // ── is_git_command tests ──────────────────────────────────────────────────
+
+    #[test]
+    fn test_is_git_command_git_push_returns_true() {
+        assert!(
+            is_git_command("git push origin main"),
+            "git push origin main must be detected as a git command"
+        );
+    }
+
+    #[test]
+    fn test_is_git_command_git_status_returns_true() {
+        assert!(is_git_command("git status"), "git status must be detected as a git command");
+    }
+
+    #[test]
+    fn test_is_git_command_git_log_returns_true() {
+        assert!(
+            is_git_command("git log --oneline -10"),
+            "git log must be detected as a git command"
+        );
+    }
+
+    #[test]
+    fn test_is_git_command_git_commit_returns_true() {
+        assert!(
+            is_git_command("git commit -m \"fix: something\""),
+            "git commit must be detected as a git command"
+        );
+    }
+
+    #[test]
+    fn test_is_git_command_git_diff_returns_true() {
+        assert!(is_git_command("git diff HEAD"), "git diff must be detected as a git command");
+    }
+
+    #[test]
+    fn test_is_git_command_cargo_test_returns_false() {
+        assert!(
+            !is_git_command("cargo test"),
+            "cargo test must not be detected as a git command"
+        );
+    }
+
+    #[test]
+    fn test_is_git_command_echo_git_returns_false() {
+        assert!(
+            !is_git_command("echo git push"),
+            "command that contains 'git' but does not start with it must return false"
+        );
+    }
+
+    #[test]
+    fn test_is_git_command_bare_git_returns_true() {
+        assert!(is_git_command("git"), "bare 'git' with no subcommand must return true");
+    }
+
+    #[test]
+    fn test_bash_git_push_sets_has_git_commands() {
+        // A Bash PostToolUsePayload with a git push command must set has_git_commands=true.
+        let payload = PostToolUsePayload {
+            tool_name: "Bash".to_string(),
+            tool_use_id: None,
+            file_references: vec![],
+            lines_added: None,
+            lines_removed: None,
+            bash_command: Some("git push origin main".to_string()),
+            succeeded: true,
+            has_errors: false,
+            result_summary: None,
+        };
+        let mut stats = ToolStats::default();
+        update_tool_stats(&mut stats, &payload);
+        assert!(
+            stats.has_git_commands,
+            "bash command 'git push origin main' must set has_git_commands=true"
+        );
+    }
+
+    #[test]
+    fn test_bash_non_git_does_not_set_has_git_commands() {
+        let payload = PostToolUsePayload {
+            tool_name: "Bash".to_string(),
+            tool_use_id: None,
+            file_references: vec![],
+            lines_added: None,
+            lines_removed: None,
+            bash_command: Some("cargo build".to_string()),
+            succeeded: true,
+            has_errors: false,
+            result_summary: None,
+        };
+        let mut stats = ToolStats::default();
+        update_tool_stats(&mut stats, &payload);
+        assert!(
+            !stats.has_git_commands,
+            "cargo build must not set has_git_commands"
+        );
+    }
+
+    // ── is_install_command ───────────────────────────────────────────────────
+
+    #[test]
+    fn test_is_install_command_cargo_install_returns_true() {
+        assert!(is_install_command("cargo install --path ."), "cargo install --path . must match");
+        assert!(is_install_command("cargo install quarterdeck"), "cargo install <crate> must match");
+    }
+
+    #[test]
+    fn test_is_install_command_make_install_returns_true() {
+        assert!(is_install_command("make install"), "make install must match");
+        assert!(is_install_command("sudo make install"), "sudo make install must match");
+    }
+
+    #[test]
+    fn test_is_install_command_npm_install_returns_true() {
+        assert!(is_install_command("npm install"), "npm install must match");
+        assert!(is_install_command("npm install --save-dev jest"), "npm install with flags must match");
+    }
+
+    #[test]
+    fn test_is_install_command_pip_install_returns_true() {
+        assert!(is_install_command("pip install -r requirements.txt"), "pip install must match");
+    }
+
+    #[test]
+    fn test_is_install_command_cargo_build_returns_false() {
+        assert!(!is_install_command("cargo build"), "cargo build must not match");
+        assert!(!is_install_command("cargo test"), "cargo test must not match");
+        assert!(!is_install_command("make"), "bare make must not match");
+    }
+
+    #[test]
+    fn test_bash_cargo_install_sets_has_install_commands() {
+        let payload = PostToolUsePayload {
+            tool_name: "Bash".to_string(),
+            tool_use_id: None,
+            file_references: vec![],
+            lines_added: None,
+            lines_removed: None,
+            bash_command: Some("cargo install --path .".to_string()),
+            succeeded: true,
+            has_errors: false,
+            result_summary: None,
+        };
+        let mut stats = ToolStats::default();
+        update_tool_stats(&mut stats, &payload);
+        assert!(
+            stats.has_install_commands,
+            "cargo install --path . must set has_install_commands=true"
+        );
+    }
+
+    #[test]
+    fn test_bash_make_install_sets_has_install_commands() {
+        let payload = PostToolUsePayload {
+            tool_name: "Bash".to_string(),
+            tool_use_id: None,
+            file_references: vec![],
+            lines_added: None,
+            lines_removed: None,
+            bash_command: Some("make install".to_string()),
+            succeeded: true,
+            has_errors: false,
+            result_summary: None,
+        };
+        let mut stats = ToolStats::default();
+        update_tool_stats(&mut stats, &payload);
+        assert!(
+            stats.has_install_commands,
+            "make install must set has_install_commands=true"
+        );
+    }
+
+    #[test]
+    fn test_bash_cargo_build_does_not_set_has_install_commands() {
+        let payload = PostToolUsePayload {
+            tool_name: "Bash".to_string(),
+            tool_use_id: None,
+            file_references: vec![],
+            lines_added: None,
+            lines_removed: None,
+            bash_command: Some("cargo build --release".to_string()),
+            succeeded: true,
+            has_errors: false,
+            result_summary: None,
+        };
+        let mut stats = ToolStats::default();
+        update_tool_stats(&mut stats, &payload);
+        assert!(
+            !stats.has_install_commands,
+            "cargo build must not set has_install_commands"
         );
     }
 }

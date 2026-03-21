@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use quarterdeck_core::store::Store;
 
+#[allow(dead_code)] // used only in release builds via #[cfg(not(debug_assertions))]
 static ASSETS: Dir = include_dir!("$CARGO_MANIFEST_DIR/src/assets");
 
 // ── Shared state ──────────────────────────────────────────────────────────────
@@ -69,6 +70,63 @@ pub async fn serve(store: quarterdeck_core::store::Store, port: u16) -> anyhow::
 
 // ── Static asset fallback ─────────────────────────────────────────────────────
 
+/// Debug build: read assets from disk on every request so HTML/CSS/JS edits
+/// are visible immediately after a browser refresh without recompiling.
+#[cfg(debug_assertions)]
+async fn serve_asset(uri: axum::http::Uri) -> impl IntoResponse {
+    use axum::http::header;
+
+    let raw_path = uri.path().trim_start_matches('/');
+
+    // Reject path traversal attempts.
+    if raw_path.contains("..") {
+        return (StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, "text/plain".to_owned())], b"bad request".to_vec()).into_response();
+    }
+
+    let asset_path = if raw_path.is_empty() { "index.html" } else { raw_path };
+
+    let assets_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/assets");
+    let full_path = std::path::Path::new(assets_dir).join(asset_path);
+
+    match tokio::fs::read(&full_path).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(asset_path).first_or_octet_stream();
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, mime.as_ref().to_owned()),
+                    (header::CACHE_CONTROL, "no-cache".to_owned()),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => {
+            // SPA routing: fall back to index.html for unknown paths.
+            let index_path = std::path::Path::new(assets_dir).join("index.html");
+            match tokio::fs::read(&index_path).await {
+                Ok(bytes) => (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
+                        (header::CACHE_CONTROL, "no-cache".to_owned()),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+                Err(_) => (
+                    StatusCode::NOT_FOUND,
+                    [(header::CONTENT_TYPE, "text/plain".to_owned())],
+                    b"index.html not found".to_vec(),
+                )
+                    .into_response(),
+            }
+        }
+    }
+}
+
+/// Release build: serve assets from the compile-time-embedded copy.
+#[cfg(not(debug_assertions))]
 async fn serve_asset(uri: axum::http::Uri) -> impl IntoResponse {
     let raw_path = uri.path().trim_start_matches('/');
     let path = if raw_path.is_empty() { "index.html" } else { raw_path };
@@ -171,6 +229,12 @@ pub struct ClassificationSummary {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ReviewStats {
+    pub reviewed: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SessionResponse {
     pub id: String,
     pub session_key: String,
@@ -184,6 +248,7 @@ pub struct SessionResponse {
     pub active_seconds: i64,
     pub status: String,
     pub classification_summary: ClassificationSummary,
+    pub review_stats: ReviewStats,
 }
 
 #[derive(Debug, Serialize)]
@@ -289,6 +354,10 @@ pub(crate) mod handlers {
                 .classification_counts_for_session(&session.id)
                 .await?;
             let dominant_category = dominant_category_from_counts(&counts);
+            let (reviewed, review_total) = state
+                .store
+                .review_counts_for_session(&session.id)
+                .await?;
             session_responses.push(SessionResponse {
                 id: session.id,
                 session_key: session.session_key,
@@ -304,6 +373,10 @@ pub(crate) mod handlers {
                 classification_summary: ClassificationSummary {
                     dominant_category,
                     categories: counts,
+                },
+                review_stats: ReviewStats {
+                    reviewed,
+                    total: review_total,
                 },
             });
         }
@@ -334,6 +407,10 @@ pub(crate) mod handlers {
             .classification_counts_for_session(&session.id)
             .await?;
         let dominant_category = dominant_category_from_counts(&counts);
+        let (reviewed, review_total) = state
+            .store
+            .review_counts_for_session(&session.id)
+            .await?;
 
         let response = SessionResponse {
             id: session.id,
@@ -350,6 +427,10 @@ pub(crate) mod handlers {
             classification_summary: ClassificationSummary {
                 dominant_category,
                 categories: counts,
+            },
+            review_stats: ReviewStats {
+                reviewed,
+                total: review_total,
             },
         };
 
@@ -385,7 +466,19 @@ pub(crate) mod handlers {
         for turn in turns {
             let classification = state
                 .store
-                .get_classification_for_turn(&turn.id)
+                .get_classification_by_method_for_turn(&turn.id, "heuristic")
+                .await?
+                .map(classification_to_response);
+
+            let human_classification = state
+                .store
+                .get_classification_by_method_for_turn(&turn.id, "human")
+                .await?
+                .map(classification_to_response);
+
+            let ai_classification = state
+                .store
+                .get_classification_by_method_for_turn(&turn.id, "ai")
                 .await?
                 .map(classification_to_response);
 
@@ -400,8 +493,8 @@ pub(crate) mod handlers {
                 tool_stats: turn.tool_stats,
                 status: turn.status,
                 classification,
-                human_classification: None,
-                ai_classification: None,
+                human_classification,
+                ai_classification,
                 prompt_text: None,
                 bash_commands: Vec::new(),
             });
@@ -631,6 +724,7 @@ pub(crate) mod handlers {
                 None,
                 &[],
                 req.notes.as_deref(),
+                None,
             )
             .await?;
 
@@ -866,10 +960,10 @@ mod tests {
         let t3 = store
             .upsert_turn(&session_id, 3, chrono::Utc::now(), None, None, 1, &ToolStats::default(), None, None)
             .await.expect("t3");
-        store.upsert_classification(&t1, "generation", 0.90, "heuristic", None, None, &[], None).await.expect("c t1");
-        store.upsert_classification(&t2, "unclassified", 0.50, "heuristic", None, None, &[], None).await.expect("c t2");
-        store.upsert_classification(&t3, "iteration", 0.75, "heuristic", None, None, &[], None).await.expect("c t3 h");
-        store.upsert_classification(&t3, "iteration", 1.0, "human", None, None, &[], None).await.expect("c t3 human");
+        store.upsert_classification(&t1, "generation", 0.90, "heuristic", None, None, &[], None, None).await.expect("c t1");
+        store.upsert_classification(&t2, "unclassified", 0.50, "heuristic", None, None, &[], None, None).await.expect("c t2");
+        store.upsert_classification(&t3, "iteration", 0.75, "heuristic", None, None, &[], None, None).await.expect("c t3 h");
+        store.upsert_classification(&t3, "iteration", 1.0, "human", None, None, &[], None, None).await.expect("c t3 human");
         (session_id, t3)
     }
 
@@ -992,6 +1086,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                None,
                 None,
             )
             .await
@@ -1155,7 +1250,7 @@ mod tests {
 
         // Seed a heuristic classification.
         store
-            .upsert_classification(&turn_id, "generation", 0.80, "heuristic", None, None, &[], None)
+            .upsert_classification(&turn_id, "generation", 0.80, "heuristic", None, None, &[], None, None)
             .await
             .expect("heuristic classification");
 
@@ -1286,6 +1381,7 @@ mod tests {
                 None,
                 &[],
                 Some("Confirmed by reviewer"),
+                None,
             )
             .await
             .expect("human classification");
@@ -1435,6 +1531,7 @@ mod tests {
                 None,
                 &[],
                 Some("AI labelled this as planning"),
+                None,
             )
             .await
             .expect("ai classification");

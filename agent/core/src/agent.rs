@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     classifier,
+    classifier_config::{load_config, ClassifierConfig},
     privacy::PrivacyGuard,
     store::Store,
     turn_detector::{TurnAccumulator, TurnUpdate},
@@ -33,12 +34,16 @@ pub struct CoreAgent {
     accumulator: Arc<Mutex<TurnAccumulator>>,
     privacy_guard: PrivacyGuard,
     data_dir: PathBuf,
+    /// Classifier configuration loaded at construction time.
+    /// Defaults to [`ClassifierConfig::default()`] when no path is provided.
+    classifier_config: ClassifierConfig,
 }
 
 impl CoreAgent {
     /// Initialize the agent.  Creates the data directory if it does not exist,
     /// opens the SQLite store, runs migrations, and loads the privacy guard
-    /// from the current working directory.
+    /// from the current working directory.  Uses the built-in default
+    /// classifier configuration.
     pub async fn new(data_dir: PathBuf) -> Result<Self> {
         Self::with_project_dir(data_dir, None).await
     }
@@ -46,10 +51,24 @@ impl CoreAgent {
     /// Initialize with an explicit project directory for `.quarterdeck/ignore`.
     ///
     /// Falls back to the current working directory when `project_dir` is
-    /// `None`.
+    /// `None`.  Uses the built-in default classifier configuration.
     pub async fn with_project_dir(
         data_dir: PathBuf,
         project_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        Self::with_config(data_dir, project_dir, None).await
+    }
+
+    /// Initialize with an explicit project directory and an optional path to a
+    /// TOML classifier config file.
+    ///
+    /// - `classifier_config_path = None` → built-in defaults.
+    /// - `classifier_config_path = Some(path)` → loaded from file; missing or
+    ///   invalid TOML is a hard error (no silent fallback).
+    pub async fn with_config(
+        data_dir: PathBuf,
+        project_dir: Option<PathBuf>,
+        classifier_config_path: Option<&Path>,
     ) -> Result<Self> {
         // Ensure the data directory exists.
         std::fs::create_dir_all(&data_dir)
@@ -67,9 +86,18 @@ impl CoreAgent {
         let privacy_guard = PrivacyGuard::load(&effective_project_dir)
             .context("loading privacy guard")?;
 
+        let classifier_config = load_config(classifier_config_path)
+            .context("loading classifier config")?;
+
+        if let Some(p) = classifier_config_path {
+            tracing::info!("Using classifier config: {}", p.display());
+        } else {
+            tracing::debug!("Using default classifier config");
+        }
+
         let accumulator = Arc::new(Mutex::new(TurnAccumulator::new(store)));
 
-        Ok(Self { accumulator, privacy_guard, data_dir })
+        Ok(Self { accumulator, privacy_guard, data_dir, classifier_config })
     }
 
     // ── Pipeline ──────────────────────────────────────────────────────────────
@@ -106,7 +134,31 @@ impl CoreAgent {
             &update
         {
             if let Some(turn) = acc.store().get_turn(turn_id).await.context("fetching turn")? {
-                let result = classifier::classify(&turn.tool_stats);
+                // Fetch the previous turn's heuristic classification for chain context.
+                let prev_category: Option<String> = if turn.ordinal > 1 {
+                    if let Some(prev_turn) = acc
+                        .store()
+                        .get_turn_by_session_and_ordinal(&turn.session_id, turn.ordinal - 1)
+                        .await
+                        .context("fetching previous turn for chain context")?
+                    {
+                        acc.store()
+                            .get_classification_by_method_for_turn(&prev_turn.id, "heuristic")
+                            .await
+                            .context("fetching previous turn classification")?
+                            .map(|c| c.category_id)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let result = classifier::classify_with_context(
+                    &turn.tool_stats,
+                    &self.classifier_config,
+                    prev_category.as_deref(),
+                );
 
                 let evidence_vec = vec![result.evidence.clone()];
                 acc.store()
@@ -119,6 +171,7 @@ impl CoreAgent {
                         result.runner_up_confidence.map(|c| c as f64),
                         &evidence_vec,
                         None,
+                        Some(&self.classifier_config.version),
                     )
                     .await
                     .context("storing classification")?;

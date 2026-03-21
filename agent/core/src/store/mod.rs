@@ -619,35 +619,38 @@ impl Store {
         runner_up_confidence: Option<f64>,
         evidence: &[String],
         notes: Option<&str>,
+        classifier_version: Option<&str>,
     ) -> Result<()> {
         let id = Uuid::now_v7().to_string();
         let evidence_json =
             serde_json::to_string(evidence).context("serializing evidence")?;
 
-        sqlx::query!(
+        sqlx::query(
             r#"
             INSERT INTO classifications
                 (id, turn_id, category_id, confidence, method,
-                 runner_up_category_id, runner_up_confidence, evidence, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 runner_up_category_id, runner_up_confidence, evidence, notes, classifier_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(turn_id, method) DO UPDATE SET
                 category_id           = excluded.category_id,
                 confidence            = excluded.confidence,
                 runner_up_category_id = excluded.runner_up_category_id,
                 runner_up_confidence  = excluded.runner_up_confidence,
                 evidence              = excluded.evidence,
-                notes                 = excluded.notes
+                notes                 = excluded.notes,
+                classifier_version    = excluded.classifier_version
             "#,
-            id,
-            turn_id,
-            category_id,
-            confidence,
-            method,
-            runner_up_category_id,
-            runner_up_confidence,
-            evidence_json,
-            notes,
         )
+        .bind(id)
+        .bind(turn_id)
+        .bind(category_id)
+        .bind(confidence)
+        .bind(method)
+        .bind(runner_up_category_id)
+        .bind(runner_up_confidence)
+        .bind(evidence_json)
+        .bind(notes)
+        .bind(classifier_version)
         .execute(&self.pool)
         .await
         .context("upserting classification")?;
@@ -660,34 +663,36 @@ impl Store {
         &self,
         turn_id: &str,
     ) -> Result<Option<Classification>> {
-        let row = sqlx::query!(
+        let row = sqlx::query(
             r#"
             SELECT id, turn_id, category_id, confidence, method,
                    runner_up_category_id, runner_up_confidence,
-                   evidence, notes, created_at
+                   evidence, notes, classifier_version, created_at
             FROM classifications
             WHERE turn_id = ?
             ORDER BY created_at DESC
             LIMIT 1
             "#,
-            turn_id
         )
+        .bind(turn_id)
         .fetch_optional(&self.pool)
         .await
         .context("fetching classification for turn")?;
 
-        row.map(|r| {
+        row.map(|r: sqlx::sqlite::SqliteRow| {
+            use sqlx::Row;
             build_classification(
-                r.id,
-                r.turn_id,
-                r.category_id,
-                r.confidence,
-                r.method,
-                r.runner_up_category_id,
-                r.runner_up_confidence,
-                r.evidence,
-                r.notes,
-                r.created_at,
+                r.get("id"),
+                r.get("turn_id"),
+                r.get("category_id"),
+                r.get("confidence"),
+                r.get("method"),
+                r.get("runner_up_category_id"),
+                r.get("runner_up_confidence"),
+                r.get("evidence"),
+                r.get("notes"),
+                r.get("classifier_version"),
+                r.get("created_at"),
             )
         })
         .transpose()
@@ -702,34 +707,36 @@ impl Store {
         turn_id: &str,
         method: &str,
     ) -> Result<Option<Classification>> {
-        let row = sqlx::query!(
+        let row = sqlx::query(
             r#"
             SELECT id, turn_id, category_id, confidence, method,
                    runner_up_category_id, runner_up_confidence,
-                   evidence, notes, created_at
+                   evidence, notes, classifier_version, created_at
             FROM classifications
             WHERE turn_id = ? AND method = ?
             LIMIT 1
             "#,
-            turn_id,
-            method,
         )
+        .bind(turn_id)
+        .bind(method)
         .fetch_optional(&self.pool)
         .await
         .context("fetching classification by method for turn")?;
 
-        row.map(|r| {
+        row.map(|r: sqlx::sqlite::SqliteRow| {
+            use sqlx::Row;
             build_classification(
-                r.id,
-                r.turn_id,
-                r.category_id,
-                r.confidence,
-                r.method,
-                r.runner_up_category_id,
-                r.runner_up_confidence,
-                r.evidence,
-                r.notes,
-                r.created_at,
+                r.get("id"),
+                r.get("turn_id"),
+                r.get("category_id"),
+                r.get("confidence"),
+                r.get("method"),
+                r.get("runner_up_category_id"),
+                r.get("runner_up_confidence"),
+                r.get("evidence"),
+                r.get("notes"),
+                r.get("classifier_version"),
+                r.get("created_at"),
             )
         })
         .transpose()
@@ -1083,6 +1090,36 @@ impl Store {
         Ok(count)
     }
 
+    // ── Review counts for a session ───────────────────────────────────────────
+
+    /// Return `(reviewed, total)` turn counts for a session.
+    ///
+    /// `total` is the number of turns in the session. `reviewed` is the number
+    /// of turns that have at least one classification with `method = 'human'`.
+    pub async fn review_counts_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(i64, i64)> {
+        // Use the non-macro query API here because COUNT(*) requires a type
+        // annotation that cannot be expressed in the offline sqlx cache format.
+        let row: (i64, i64) = sqlx::query_as(
+            r#"
+            SELECT
+                COUNT(DISTINCT c.turn_id) AS reviewed,
+                COUNT(*) AS total
+            FROM turns t
+            LEFT JOIN classifications c ON c.turn_id = t.id AND c.method = 'human'
+            WHERE t.session_id = ?
+            "#,
+        )
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await
+        .context("fetching review counts for session")?;
+
+        Ok(row)
+    }
+
     // ── Classification summary for a session ─────────────────────────────────
 
     /// Return per-category counts for all classified turns in a session.
@@ -1431,6 +1468,47 @@ impl Store {
             .collect())
     }
 
+    /// Fetch a single turn by its session ID and ordinal position.
+    ///
+    /// Returns `None` if no turn with the given session ID and ordinal exists.
+    /// Used to retrieve the previous turn for chain context annotations.
+    pub async fn get_turn_by_session_and_ordinal(
+        &self,
+        session_id: &str,
+        ordinal: i64,
+    ) -> Result<Option<Turn>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT id, session_id, ordinal, started_at, ended_at, duration_ms,
+                   event_count, tool_stats, intent_label, status, created_at
+            FROM turns
+            WHERE session_id = ? AND ordinal = ?
+            "#,
+            session_id,
+            ordinal
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .context("fetching turn by session and ordinal")?;
+
+        row.map(|r| {
+            build_turn(
+                r.id,
+                r.session_id,
+                r.ordinal,
+                r.started_at,
+                r.ended_at,
+                r.duration_ms,
+                r.event_count,
+                r.tool_stats,
+                r.intent_label,
+                r.status,
+                r.created_at,
+            )
+        })
+        .transpose()
+    }
+
     /// Returns the maximum ordinal for all turns in the given session, or None
     /// if no turns exist.
     ///
@@ -1573,6 +1651,7 @@ fn build_classification(
     runner_up_confidence: Option<f64>,
     evidence: Option<String>,
     notes: Option<String>,
+    classifier_version: Option<String>,
     created_at: String,
 ) -> Result<Classification> {
     let evidence_vec: Vec<String> = evidence
@@ -1590,6 +1669,7 @@ fn build_classification(
         runner_up_confidence,
         evidence: evidence_vec,
         notes,
+        classifier_version,
         created_at: parse_dt(&created_at)?,
     })
 }
@@ -1857,6 +1937,7 @@ mod tests {
                 Some(0.41),
                 &evidence,
                 None,
+                None,
             )
             .await
             .expect("upsert classification");
@@ -1911,6 +1992,7 @@ mod tests {
                 Some(0.40),
                 &["Below confidence threshold (0.45 < 0.60) — unclassified".to_string()],
                 None,
+                None,
             )
             .await
             .expect("upsert");
@@ -1952,7 +2034,7 @@ mod tests {
             .expect("turn");
 
         store
-            .upsert_classification(&turn_id, "generation", 0.70, "heuristic", None, None, &[], None)
+            .upsert_classification(&turn_id, "generation", 0.70, "heuristic", None, None, &[], None, None)
             .await
             .expect("first");
 
@@ -1965,6 +2047,7 @@ mod tests {
                 None,
                 None,
                 &["Edit calls detected".to_string()],
+                None,
                 None,
             )
             .await
@@ -2037,7 +2120,7 @@ mod tests {
         assert_eq!(stats.unclassified_turns, 1, "one unclassified turn");
 
         store
-            .upsert_classification(&turn_id, "generation", 0.75, "heuristic", None, None, &[], None)
+            .upsert_classification(&turn_id, "generation", 0.75, "heuristic", None, None, &[], None, None)
             .await
             .expect("classify");
 

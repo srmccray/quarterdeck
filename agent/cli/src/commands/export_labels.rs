@@ -173,6 +173,7 @@ mod tests {
                 None,
                 &["High write ratio (0.80)".to_string()],
                 None,
+                None,
             )
             .await
             .expect("heuristic classification");
@@ -225,6 +226,7 @@ mod tests {
                 None,
                 &[],
                 Some("Confirmed: clearly a generation turn"),
+                None,
             )
             .await
             .expect("human classification");
@@ -258,6 +260,7 @@ mod tests {
                 None,
                 &[],
                 Some("Actually an iteration turn"),
+                None,
             )
             .await
             .expect("human correction");
@@ -321,6 +324,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                None,
                 None,
             )
             .await
@@ -397,6 +401,7 @@ mod tests {
                 None,
                 &[],
                 Some("AI confirmed: generation turn"),
+                None,
             )
             .await
             .expect("ai classification");
@@ -434,6 +439,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                None,
                 None,
             )
             .await
